@@ -76,6 +76,7 @@ def _serialize_schedule(s: Schedule) -> dict:
         "start_time":     s.start_time,
         "end_time":       s.end_time,
         "meeting_link":   s.meeting_link,
+        "recording_url":  s.recording_url,
         "is_recurring":   s.is_recurring,
         "recurrence_rule": s.recurrence_rule,
         "created_at":     s.created_at,
@@ -425,6 +426,7 @@ async def create_schedule(
         start_time=payload.start_time,
         end_time=payload.end_time,
         meeting_link=payload.meeting_link,
+        recording_url=payload.recording_url,
         is_recurring=payload.is_recurring,
         recurrence_rule=payload.recurrence_rule,
     )

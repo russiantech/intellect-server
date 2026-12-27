@@ -246,6 +246,10 @@ async def update_category(cat_id: int, payload: CategoryCreate, db: Session = De
     cat = db.query(Category).filter(Category.id == cat_id).first()
     if not cat:
         raise HTTPException(status_code=404, detail="Category not found")
+    if payload.title and payload.title != cat.title:
+        clash = db.query(Category).filter(Category.title == payload.title, Category.id != cat_id).first()
+        if clash:
+            raise HTTPException(status_code=400, detail="Another category already uses that title")
     for k, v in payload.model_dump(exclude_none=True).items():
         setattr(cat, k, v)
     if payload.title:
@@ -829,9 +833,10 @@ async def create_schedule(
     schedule = Schedule(
         title=payload.title, description=payload.description,
         start_time=payload.start_time, end_time=payload.end_time,
-        meeting_link=payload.meeting_link, is_recurring=payload.is_recurring,
+        meeting_link=payload.meeting_link, recording_url=payload.recording_url,
+        is_recurring=payload.is_recurring,
         recurrence_rule=payload.recurrence_rule,
-        course_id=payload.course_id, tutor_id=admin.id,
+        course_id=payload.course_id, tutor_id=payload.tutor_id or admin.id,
     )
     db.add(schedule)
     db.commit()
@@ -859,7 +864,8 @@ async def list_schedules(
         {
             "id": s.id, "title": s.title, "description": s.description,
             "start_time": s.start_time, "end_time": s.end_time,
-            "meeting_link": s.meeting_link, "course_id": s.course_id,
+            "meeting_link": s.meeting_link, "recording_url": s.recording_url,
+            "is_recurring": s.is_recurring, "course_id": s.course_id,
             "tutor_id": s.tutor_id,
         }
         for s in schedules

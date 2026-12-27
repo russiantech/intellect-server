@@ -477,6 +477,8 @@ class Schedule(Base, TimestampMixin):
     start_time:      Mapped[datetime]      = mapped_column(DateTime(timezone=True), nullable=False)
     end_time:        Mapped[datetime]      = mapped_column(DateTime(timezone=True), nullable=False)
     meeting_link:    Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    recording_url:   Mapped[Optional[str]] = mapped_column(String(1000), nullable=True,
+        comment="Absolute http(s) URL of the session recording, added after the class.")
     is_recurring:    Mapped[bool]          = mapped_column(Boolean, default=False)
     recurrence_rule: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
 

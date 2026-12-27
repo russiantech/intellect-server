@@ -23,6 +23,10 @@ async def request_creator_role(
     user: User = Depends(get_current_verified_user),
     db: Session = Depends(get_db),
 ):
+    if payload.requested_role not in ("creator", "tutor"):
+        raise HTTPException(status_code=400, detail="Unsupported role requested")
+    if user.has_role(payload.requested_role):
+        raise HTTPException(status_code=400, detail=f"You already have the {payload.requested_role} role")
     existing = db.query(TeamRequest).filter(
         TeamRequest.user_id == user.id,
         TeamRequest.requested_role == payload.requested_role,

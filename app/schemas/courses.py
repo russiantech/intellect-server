@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Optional, List, Dict, Any
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.enums import (
     CourseStatus, CourseLevel, ContentType, 
@@ -532,16 +532,42 @@ class PathUpdate(BaseModel):
 
 # ── Schedule ──────────────────────────────────────────────────────────────────
 
+def normalize_web_url(v: Optional[str]) -> Optional[str]:
+    """Return an absolute http(s) URL or None.
+
+    A scheme-less value such as "meet.google.com/abc" would otherwise be rendered
+    by the browser as a *relative* link (e.g. http://localhost:5173/...), so we
+    prefix https://. Non-web schemes (javascript:, data:, ...) are rejected.
+    """
+    if v is None:
+        return None
+    v = v.strip()
+    if not v:
+        return None
+    low = v.lower()
+    if low.startswith(("http://", "https://")):
+        return v
+    if "://" in low or low.startswith(("javascript:", "data:", "vbscript:", "mailto:")):
+        raise ValueError("Only http(s) links are allowed")
+    return "https://" + v.lstrip("/")
+
+
 class ScheduleCreate(BaseModel):
     title: str
     description: Optional[str] = None
     start_time: datetime
     end_time: datetime
     meeting_link: Optional[str] = None
+    recording_url: Optional[str] = None
     is_recurring: bool = False
     recurrence_rule: Optional[str] = None
     course_id: Optional[int] = None
     tutor_id: Optional[int] = None
+
+    @field_validator("meeting_link", "recording_url", mode="before")
+    @classmethod
+    def _clean_url(cls, v):
+        return normalize_web_url(v)
 
 
 class ScheduleUpdate(BaseModel):
@@ -550,8 +576,14 @@ class ScheduleUpdate(BaseModel):
     start_time: Optional[datetime] = None
     end_time: Optional[datetime] = None
     meeting_link: Optional[str] = None
+    recording_url: Optional[str] = None
     is_recurring: Optional[bool] = None
     recurrence_rule: Optional[str] = None
+
+    @field_validator("meeting_link", "recording_url", mode="before")
+    @classmethod
+    def _clean_url(cls, v):
+        return normalize_web_url(v)
 
 
 class MarkAttendance(BaseModel):

@@ -21,7 +21,6 @@ from fastapi.staticfiles import StaticFiles
 
 from app.core.config import get_app_config
 from app.core.exceptions import setup_exception_handlers
-# from app.core.performance.middleware import add_performance_middleware
 
 app_config = get_app_config()
 LOG_LEVEL = logging.DEBUG if app_config.general_config.development_mode else logging.INFO
@@ -29,9 +28,6 @@ LOG_DIR = os.environ.get("LOG_DIR", "/tmp/logs" if os.environ.get("VERCEL") else
 os.makedirs(LOG_DIR, exist_ok=True)
 
 
-# 
-# print(f"DEBUG api_url_override={app_config.hosting_config.api_url_override!r}")
-print(f"DEBUG computed api_url={app_config.hosting_config.api_url!r}")
 
 def setup_logging():
     root = logging.getLogger()
@@ -127,9 +123,6 @@ app = FastAPI(
 # ═══════════════════════════════════════════════════════════════════════════════
 # 2. STATIC FILES (mount before middleware so middleware can intercept)
 # ═══════════════════════════════════════════════════════════════════════════════
-""" 
-Remove the whole /uploads mount and directory creation — files now live on Supabase/S3/Cloudinary and are served by public URLs, not by this API
-"""
 # ═══════════════════════════════════════════════════════════════════════════════
 # 2. STATIC FILES
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -145,8 +138,10 @@ if not os.environ.get("VERCEL"):
     app.mount("/uploads", StaticFiles(directory=_uploads_dir), name="uploads")
     logger.info("Serving uploads from %s at /uploads", _uploads_dir)
 
-_static_dir = Path("static")
-_static_dir.mkdir(exist_ok=True)
+# Single source of truth for packaged static assets: server/app/static
+# (resolved from this file, so it no longer depends on the process cwd).
+_static_dir = Path(__file__).resolve().parent / "app" / "static"
+_static_dir.mkdir(parents=True, exist_ok=True)
 app.mount("/static", StaticFiles(directory=str(_static_dir)), name="static")
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -160,16 +155,32 @@ setup_exception_handlers(app)  # ← Only 1 argument: app
 # 4. FASTAPI-NATIVE MIDDLEWARE (CORS, Gzip — safe to use add_middleware)
 # ═══════════════════════════════════════════════════════════════════════════════
 
+# Performance middleware (pure ASGI). add_middleware makes the LAST one added the
+# OUTERMOST, so these are added first => they sit INSIDE CORS and GZip. That keeps
+# cached bodies uncompressed and free of per-origin CORS headers.
+from app.core.performance.middleware import (
+    ResponseCacheMiddleware, StaticCacheMiddleware, TimingMiddleware,
+)
+app.add_middleware(StaticCacheMiddleware)
+app.add_middleware(
+    ResponseCacheMiddleware,
+    ttl=60,
+    paths=["/api/v1/courses", "/api/v1/categories", "/api/v1/paths", "/api/v1/users/instructors"],
+    exclude_paths=["/api/v1/auth", "/api/v1/enroll", "/api/v1/payments",
+                   "/api/v1/progress", "/api/v1/admin"],
+)
+app.add_middleware(TimingMiddleware)
+
 _cors_origins = app_config.security_config.cors_allowed_origins
 if isinstance(_cors_origins, str):
     _cors_origins = [o.strip() for o in _cors_origins.split(",") if o.strip()]
 elif not isinstance(_cors_origins, list):
     _cors_origins = ["http://localhost:5173"]
 if app_config.general_config.development_mode and not _cors_origins:
-    _cors_origins = ["*"]
+    # "*" is invalid together with credentials, so use the dev server origins.
+    _cors_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
 
 logger.info("CORS allowed origins: %s", _cors_origins)
-logger.info("DB URI: %s", app_config.database_config.sql_connection_string)
 
 app.add_middleware(
     CORSMiddleware,
@@ -184,61 +195,18 @@ app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# 5. ROUTERS (register BEFORE wrapping with pure ASGI middleware)
+# 5. ROUTERS
 # ═══════════════════════════════════════════════════════════════════════════════
 
 from app.api.root_router import root_router, health_router
 app.include_router(root_router)
 app.include_router(health_router)
 
+from app.api.seo import seo_router
+app.include_router(seo_router)
+
 from app.api.v1_router import v1_router
 app.include_router(v1_router)
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# 6. PURE ASGI MIDDLEWARE WRAP (outermost layer)
-# ═══════════════════════════════════════════════════════════════════════════════
-# CRITICAL: This must happen AFTER all routers are registered.
-# The returned object is an ASGI app, but we keep the original FastAPI
-# app reference for uvicorn. The middleware wraps app.__call__ instead.
-
-# Option A: Wrap app.__call__ directly (recommended — keeps app as FastAPI instance)
-_original_call = app.__call__
-
-async def _wrapped_call(scope, receive, send):
-    # Build middleware stack around the original call
-    from app.core.performance.middleware import (
-        TimingMiddleware,
-        RequestCoalescingMiddleware,
-        ResponseCacheMiddleware,
-        ETagMiddleware,
-        StaticCacheMiddleware,
-    )
-    
-    # Innermost: the original FastAPI app
-    asgi_app = _original_call
-    
-    # Wrap with middleware (inner → outer)
-    asgi_app = StaticCacheMiddleware(asgi_app)
-    asgi_app = ETagMiddleware(asgi_app)
-    asgi_app = ResponseCacheMiddleware(
-        asgi_app,
-        ttl=300,
-        paths=["/api/v1/courses", "/api/v1/categories", "/api/v1/paths"],
-        exclude_paths=[
-            "/api/v1/auth",
-            "/api/v1/enroll",
-            "/api/v1/payments",
-            "/api/v1/progress",
-            "/api/v1/admin",
-        ],
-    )
-    asgi_app = RequestCoalescingMiddleware(asgi_app)
-    asgi_app = TimingMiddleware(asgi_app)
-    
-    await asgi_app(scope, receive, send)
-
-app.__call__ = _wrapped_call
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

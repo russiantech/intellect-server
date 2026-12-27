@@ -52,8 +52,6 @@ LOGO_FILENAME = "logo.png"
 _LOGO_CANDIDATES: list[Path] = [
     Path(__file__).parent.parent / "static" / "images" / "logos" / "favicon.png",
     Path(__file__).parent.parent / "static" / "images" / "logos" / "favicon.ico",
-    Path("static") / "images" / "logos" / "favicon.png",
-    Path("static") / "images" / "logos" / "favicon.ico",
 ]
 
 _cached_logo: Optional[tuple[bytes, str]] = None   # (raw_bytes, mime_type)

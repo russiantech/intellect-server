@@ -79,16 +79,31 @@ class ResponseCacheMiddleware:
         ]
         self._cache: Dict[str, Tuple[bytes, int, List, float]] = {}
     
+    # Hard exclusions regardless of configuration: token-bearing/streamed routes.
+    _NEVER_CACHE = ("/api/v1/courses/serve",)
+    MAX_ENTRIES = 512
+
+    @staticmethod
+    def _is_personalised(scope: Scope) -> bool:
+        """Requests carrying credentials may receive user-specific bodies
+        (e.g. is_enrolled) and must never be served from / stored in a shared cache."""
+        for name, _ in scope.get("headers", []):
+            if name in (b"authorization", b"cookie"):
+                return True
+        return False
+
     def _should_cache(self, scope: Scope) -> bool:
-        if scope.get("method") != "GET":
+        if scope.get("type") != "http" or scope.get("method") != "GET":
+            return False
+        if self._is_personalised(scope):
             return False
         path = scope.get("path", "")
-        if any(path.startswith(ex) for ex in self.exclude_paths):
+        if any(path.startswith(ex) for ex in self.exclude_paths + list(self._NEVER_CACHE)):
             return False
         if not any(path.startswith(p) for p in self.paths):
             return False
         return True
-    
+
     def _cache_key(self, scope: Scope) -> str:
         path = scope.get("path", "")
         query = scope.get("query_string", b"")
@@ -129,11 +144,14 @@ class ResponseCacheMiddleware:
                 body_chunks.append(message.get("body", b""))
                 if not message.get("more_body", False):
                     full_body = b"".join(body_chunks)
-                    if status_code == 200:
+                    has_cookie = any(h[0] == b"set-cookie" for h in response_headers)
+                    if status_code == 200 and not has_cookie:
+                        if len(self._cache) >= self.MAX_ENTRIES:
+                            self._cache.pop(next(iter(self._cache)), None)
                         store_headers = [list(h) for h in response_headers]
-                        store_headers.append([b"x-cache", b"MISS"])
                         self._cache[key] = (full_body, status_code, store_headers, now + self.ttl)
-                    await send({"type": "http.response.start", "status": status_code, "headers": response_headers})
+                    out_headers = list(response_headers) + [[b"x-cache", b"MISS"]]
+                    await send({"type": "http.response.start", "status": status_code, "headers": out_headers})
                     await send({"type": "http.response.body", "body": full_body, "more_body": False})
         
         await self.app(scope, receive, caching_send)
@@ -208,7 +226,8 @@ class RequestCoalescingMiddleware:
         self._events: Dict[str, any] = {}
     
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope.get("method") != "GET":
+        if (scope.get("type") != "http" or scope.get("method") != "GET"
+                or ResponseCacheMiddleware._is_personalised(scope)):
             await self.app(scope, receive, send)
             return
         
