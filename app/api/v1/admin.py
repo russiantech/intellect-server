@@ -1,6 +1,7 @@
 import uuid
 import logging
 from datetime import datetime, timezone, timedelta
+from pydantic import BaseModel
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Query
 from sqlalchemy.orm import Session, joinedload
@@ -192,6 +193,26 @@ async def update_brand_config(
 # ═══════════════════════════════════════════════════════════════════════════════
 # CATEGORIES — complete CRUD (moved from categories.py; kept here for consistency)
 # ═══════════════════════════════════════════════════════════════════════════════
+
+class CreatorPlanUpdate(BaseModel):
+    plan: str
+    expires_at: Optional[datetime] = None
+
+
+@router.put("/users/{user_id}/creator-plan", dependencies=[Depends(require_admin)])
+async def set_creator_plan(user_id: int, payload: CreatorPlanUpdate, db: Session = Depends(get_db)):
+    """Assign a creator entitlement tier (free | pro | organisation)."""
+    from app.core.entitlements import PLANS
+    if payload.plan not in PLANS:
+        raise HTTPException(status_code=400, detail=f"Plan must be one of {list(PLANS)}")
+    u = db.query(User).filter(User.id == user_id).first()
+    if not u:
+        raise HTTPException(status_code=404, detail="User not found")
+    u.creator_plan = payload.plan
+    u.creator_plan_expires_at = payload.expires_at if payload.plan != "free" else None
+    db.commit()
+    return SuccessResponse(message=f"Creator plan set to {payload.plan}")
+
 
 @router.get("/categories", dependencies=[Depends(require_admin)])
 async def list_categories(
@@ -884,16 +905,18 @@ async def mark_attendance(
         raise HTTPException(status_code=404, detail="Schedule not found")
 
     for student_id in payload.student_ids:
+        status = "present" if payload.present else "absent"
         existing = db.query(AttendanceRecord).filter(
-            AttendanceRecord.student_id == student_id,
+            AttendanceRecord.user_id == student_id,
             AttendanceRecord.schedule_id == schedule_id,
         ).first()
         if existing:
-            existing.present = payload.present
+            existing.status = status
+            existing.marked_by_id = admin.id
         else:
             db.add(AttendanceRecord(
-                student_id=student_id, schedule_id=schedule_id,
-                present=payload.present, marked_by_id=admin.id,
+                user_id=student_id, schedule_id=schedule_id,
+                status=status, marked_by_id=admin.id,
             ))
     db.commit()
     return SuccessResponse(message=f"Attendance marked for {len(payload.student_ids)} student(s)")

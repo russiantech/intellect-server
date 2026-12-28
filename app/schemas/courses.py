@@ -89,6 +89,7 @@ class CourseCreate(BaseModel):
     tag_ids: List[int] = []
     preview_video: Optional[str] = None
     creator_pct: Optional[float] = Field(None, ge=0, le=100)
+    refund_window_days: Optional[int] = Field(None, ge=0, le=30)   # creator-set; earnings clear after this
     # Instructor-led fee
     instructor_led_fee: Optional[float] = Field(
         None,
@@ -221,6 +222,7 @@ class CourseUpdate(BaseModel):
 
     # ── Revenue share ─────────────────────────────
     creator_pct: Optional[float] = Field(None, ge=0, le=100)
+    refund_window_days: Optional[int] = Field(None, ge=0, le=30)   # creator-set; earnings clear after this
 
     # ── Cleanup helper ────────────────────────────
     @field_validator("subscription_interval", "preview_video", mode="before")

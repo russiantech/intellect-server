@@ -51,7 +51,7 @@ from sqlalchemy import (
     Boolean, DateTime, Float, ForeignKey,
     Integer, JSON, String, Text, UniqueConstraint,
 )
-from sqlalchemy import Enum as SAEnum
+from sqlalchemy import Enum as SAEnum, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.database import Base
@@ -477,6 +477,8 @@ class Schedule(Base, TimestampMixin):
     start_time:      Mapped[datetime]      = mapped_column(DateTime(timezone=True), nullable=False)
     end_time:        Mapped[datetime]      = mapped_column(DateTime(timezone=True), nullable=False)
     meeting_link:    Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    # In-app live room (premium). When set, the session is hosted inside Intellect.
+    room_name:       Mapped[Optional[str]] = mapped_column(String(120), nullable=True, unique=True)
     recording_url:   Mapped[Optional[str]] = mapped_column(String(1000), nullable=True,
         comment="Absolute http(s) URL of the session recording, added after the class.")
     is_recurring:    Mapped[bool]          = mapped_column(Boolean, default=False)
@@ -484,7 +486,15 @@ class Schedule(Base, TimestampMixin):
 
     course_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("courses.id"), nullable=True)
     tutor_id:  Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("users.id"),   nullable=True)
+    # A session may belong to a course, a learning path, or neither (standalone).
+    path_id:   Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("learning_paths.id", ondelete="SET NULL"), nullable=True, index=True)
+    created_by_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    # Who may see it: "enrolled" (course/path learners), "all" (any signed-in user), "selected" (invitees only).
+    audience: Mapped[str] = mapped_column(String(20), default="enrolled", server_default="enrolled", nullable=False)
+    # Whether the audience (not just staff) can open the recording afterwards.
+    recording_visible: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"), nullable=False)
 
+    invitees = relationship("User", secondary="schedule_invitees", lazy="select")
     course = relationship("Course", back_populates="schedules")
     tutor  = relationship("User", back_populates="schedules_as_tutor", foreign_keys=[tutor_id])
     attendance_records: Mapped[List["AttendanceRecord"]] = relationship(

@@ -613,9 +613,10 @@ def _course_dict(
 
     # Fast-path: use pre-computed feedback stats
     if _feedback_stats is not None:
-        avg_rating, _ = _feedback_stats.get(course.id, (None, 0))
+        avg_rating, feedback_count = _feedback_stats.get(course.id, (None, 0))
     else:
         avg_rating = None
+        feedback_count = len(course.feedbacks or [])
         if course.feedbacks:
             avg_rating = round(
                 sum(f.rating for f in course.feedbacks) / len(course.feedbacks), 1
@@ -658,6 +659,7 @@ def _course_dict(
         "topics_count":              topics_count,
         "enrolled_count":            len(course.enrollments),
         "avg_rating":                avg_rating,
+        "feedback_count":            feedback_count,
         "is_enrolled":               enrollment is not None,
         "progress_pct":              enrollment.progress_pct if enrollment else 0.0,
         "created_at":                course.created_at,

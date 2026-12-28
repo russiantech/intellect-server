@@ -9,6 +9,7 @@ Fixes:
 
 import logging
 import os
+from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -89,7 +90,33 @@ async def lifespan(app: FastAPI):
     else:
         logger.info("OAuth providers active: %s", list(app_config.oauth_provider_config.keys()))
 
+    import asyncio
+
+    async def _auto_payout_loop():
+        """Ticks every 10 minutes; the admin-controlled settings decide whether and how often it pays."""
+        from app.db.database import get_session_maker
+        from app.services import payouts as payout_svc
+        last_run = None
+        while True:
+            await asyncio.sleep(600)
+            db = get_session_maker()()
+            try:
+                cfg = payout_svc.settings(db)
+                due = last_run is None or (datetime.now(timezone.utc) - last_run).total_seconds() >= cfg["auto_payouts_interval_minutes"] * 60
+                if cfg["auto_payouts_enabled"] and due:
+                    last_run = datetime.now(timezone.utc)
+                    logger.info("Auto payouts: %s", await payout_svc.run_auto_payouts(db, payout_svc.get_gateway()))
+            except Exception:
+                logger.exception("Auto payout run failed")
+            finally:
+                db.close()
+
+    auto_task = asyncio.create_task(_auto_payout_loop())
+
     yield
+
+    if auto_task:
+        auto_task.cancel()
 
     try:
         from app.db.database import close_db
@@ -135,8 +162,33 @@ app = FastAPI(
 _uploads_dir = os.path.abspath(app_config.storage_config.filesystem_base_path)
 if not os.environ.get("VERCEL"):
     os.makedirs(_uploads_dir, exist_ok=True)
-    app.mount("/uploads", StaticFiles(directory=_uploads_dir), name="uploads")
-    logger.info("Serving uploads from %s at /uploads", _uploads_dir)
+    from starlette.exceptions import HTTPException as _StarletteHTTPException
+    from starlette.responses import RedirectResponse
+    from urllib.parse import urlparse
+
+    class _UploadsFiles(StaticFiles):
+        """Serve local uploads; if a file isn't on this machine, send the browser to the host that has it.
+
+        Set MEDIA_FALLBACK_URL (e.g. https://intellect-api.salesnet.ng) on dev/staging machines that share a
+        database with production but not its upload folder. Never redirects to itself, so it is inert in production.
+        """
+        async def get_response(self, path, scope):
+            try:
+                return await super().get_response(path, scope)
+            except _StarletteHTTPException as exc:
+                fallback = (os.environ.get("MEDIA_FALLBACK_URL") or "").rstrip("/")
+                if exc.status_code == 404 and fallback:
+                    host = dict(scope.get("headers") or []).get(b"host", b"").decode()
+                    if urlparse(fallback).netloc and urlparse(fallback).netloc != host:
+                        return RedirectResponse(f"{fallback}/uploads/{path}", status_code=307)
+                raise
+
+    app.mount("/uploads", _UploadsFiles(directory=_uploads_dir), name="uploads")
+    _n_files = sum(len(f) for _, _, f in os.walk(_uploads_dir))
+    logger.info("Serving uploads from %s at /uploads (%d files)", _uploads_dir, _n_files)
+    if _n_files == 0:
+        logger.warning("Uploads folder %s is empty: media stored in the database will 404 here. "
+                       "Point APP_FILESYSTEM_BASE_PATH at the folder that holds your files, or set MEDIA_FALLBACK_URL.", _uploads_dir)
 
 # Single source of truth for packaged static assets: server/app/static
 # (resolved from this file, so it no longer depends on the process cwd).
@@ -204,6 +256,8 @@ app.include_router(health_router)
 
 from app.api.seo import seo_router
 app.include_router(seo_router)
+from app.api.seo_render import router as seo_render_router
+app.include_router(seo_render_router)
 
 from app.api.v1_router import v1_router
 app.include_router(v1_router)

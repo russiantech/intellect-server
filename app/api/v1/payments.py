@@ -1,3 +1,9 @@
+def _get_revenue_split(item, db):
+    """Course or LearningPath — see app/services/revenue.py."""
+    from app.services.revenue import get_revenue_split
+    return get_revenue_split(item, db)
+
+
 # """
 # Intellect LMS — Payments API  v3
 
@@ -1431,7 +1437,8 @@ async def initiate_payment(
     }
 
     tx_ref = f"ILT-{uuid.uuid4().hex[:16].upper()}"
-    cp, pp = _get_revenue_split(course, db)
+    cp, pp = _get_revenue_split(course or path, db)
+    rwd = getattr(course or path, "refund_window_days", None)   # snapshot: later edits can't release old earnings early
 
     # ── Subscription with explicit plan_id ────────────────────────────────────
     if eff_type_str == "subscription" and getattr(payload, "plan_id", None):
@@ -1456,6 +1463,7 @@ async def initiate_payment(
             amount=plan.amount, currency=plan.currency,
             provider="paystack", payment_type="subscription",
             paystack_plan_code=plan.paystack_plan_code,
+            refund_window_days=rwd,
             creator_amount=round(plan.amount * cp / 100, 2),
             platform_amount=round(plan.amount * pp / 100, 2),
             user_id=user.id, course_id=payload.course_id, path_id=payload.path_id,
@@ -1518,6 +1526,7 @@ async def initiate_payment(
                 amount=price, currency="NGN",
                 provider="paystack", payment_type="subscription",
                 paystack_plan_code=plan_code,
+                refund_window_days=rwd,
                 creator_amount=round(price * cp / 100, 2),
                 platform_amount=round(price * pp / 100, 2),
                 user_id=user.id, course_id=payload.course_id, path_id=payload.path_id,
@@ -1560,6 +1569,7 @@ async def initiate_payment(
         provider="paystack",
         payment_type=eff_type_str,
         installment_number=installment,
+        refund_window_days=rwd,
         creator_amount=round(price * cp / 100, 2),
         platform_amount=round(price * pp / 100, 2),
         user_id=user.id, course_id=payload.course_id, path_id=payload.path_id,
@@ -1713,6 +1723,18 @@ async def paystack_webhook(
                 )
                 db.commit()
 
+    elif ev in ("transfer.success", "transfer.failed", "transfer.reversed"):
+        # Creator payout lifecycle (additive; does not touch checkout handling above)
+        from app.models.payments import Payout
+        po = db.query(Payout).filter(Payout.reference == data.get("reference")).first()
+        if po and po.status in ("processing", "held"):
+            if ev == "transfer.success":
+                po.status, po.paid_at = "paid", datetime.now(timezone.utc)
+            else:
+                po.status = "failed"
+                po.failure_reason = (data.get("reason") or ev)[:300]
+            db.commit()
+
     elif ev == "invoice.payment_succeeded":
         sub_code = (
             data.get("subscription", {}).get("subscription_code")
@@ -1730,6 +1752,7 @@ async def paystack_webhook(
                     provider="paystack", payment_type="subscription",
                     paystack_plan_code=p.paystack_plan_code,
                     subscription_code=sub_code,
+                    refund_window_days=p.refund_window_days,
                     creator_amount=p.creator_amount,
                     platform_amount=p.platform_amount,
                     user_id=p.user_id, course_id=p.course_id, path_id=p.path_id,

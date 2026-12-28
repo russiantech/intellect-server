@@ -9,7 +9,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import relationship, Mapped, mapped_column
 from sqlalchemy.sql import func
-from sqlalchemy import Enum as SAEnum
+from sqlalchemy import Enum as SAEnum, text
 
 from app.db.database import Base
 from app.models.base import TimestampMixin
@@ -254,6 +254,20 @@ class TeamRequest(Base, TimestampMixin):
     user: Mapped["User"] = relationship("User", back_populates="team_requests", foreign_keys=[user_id])
 
 
+class PathCollabRequest(Base, TimestampMixin):
+    """Request to add a course owned by someone else to a learning path (status: pending/approved/rejected)."""
+    __tablename__ = "path_collab_requests"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    path_id: Mapped[int] = mapped_column(Integer, ForeignKey("learning_paths.id", ondelete="CASCADE"), nullable=False, index=True)
+    course_id: Mapped[int] = mapped_column(Integer, ForeignKey("courses.id", ondelete="CASCADE"), nullable=False, index=True)
+    requested_by_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)
+    decided_by_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
+    decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    path: Mapped["LearningPath"] = relationship("LearningPath")
+    course: Mapped["Course"] = relationship("Course")
+
+
 class Invite(Base, TimestampMixin):
     __tablename__ = "invites"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -281,6 +295,11 @@ class Partnership(Base, TimestampMixin):
     active_students: Mapped[int] = mapped_column(Integer, default=0)
     contract_start: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     contract_end: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Public agency profile (opt-in: nothing is exposed unless an admin sets is_public)
+    slug: Mapped[Optional[str]] = mapped_column(String(160), unique=True, nullable=True, index=True)
+    about: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    website: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    is_public: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
     managed_by_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
     partner_user_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
     courses: Mapped[List["Course"]] = relationship("Course", secondary="partner_course_assoc")

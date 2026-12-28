@@ -45,7 +45,7 @@ from app.models.quizzes import (
 
 # ── Payments & Enrollments ────────────────────────────────────────
 from app.models.payments import (
-    Payment, Enrollment, PathEnrollment, Discount,
+    Payment, Enrollment, PathEnrollment, Discount, PayoutAccount, Payout, PlatformSetting,
 )
 
 # ── Association tables ────────────────────────────────────────────
@@ -66,7 +66,7 @@ from app.models.association_tables import (
 
 from app.models.misc import (
     Notification, Message, Broadcast,
-    Partnership, PartnerStudent, TeamRequest, Invite,
+    Partnership, PartnerStudent, TeamRequest, Invite, PathCollabRequest,
     TutorAssignment, Feedback, BrandConfig
 )
 
@@ -99,11 +99,11 @@ __all__ = [
     # "Assessment", "LegacyQuestion", "LegacyAssessmentSubmission", "LegacyAnswer",
 
     # Payments
-    "Payment", "Enrollment", "PathEnrollment", "Discount",
+    "Payment", "Enrollment", "PathEnrollment", "Discount", "PayoutAccount", "Payout", "PlatformSetting",
     
     # Messaging, partnerships, team
     "Notification", "Message", "Broadcast",
-    "Partnership", "PartnerStudent", "TeamRequest", "Invite",
+    "Partnership", "PartnerStudent", "TeamRequest", "Invite", "PathCollabRequest",
     "TutorAssignment", "Feedback", "BrandConfig",
 
     # Association tables

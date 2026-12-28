@@ -27,15 +27,19 @@ class Role(Base, TimestampMixin):
 
 class User(Base, TimestampMixin):
     __tablename__ = "users"
+    # Index layout mirrors the migrated database exactly (no schema change):
+    #   ix_users_username -> UNIQUE, created by the column's unique=True + index=True
+    #   ix_users_email    -> non-unique (see migration edf501b4a117); email uniqueness
+    #                        is enforced by the column's unique=True constraint.
+    # Each name is declared once, so metadata.create_all() no longer collides.
     __table_args__ = (
         Index("ix_users_email", "email"),
-        Index("ix_users_username", "username"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     name: Mapped[Optional[str]] = mapped_column(String(150))
     username: Mapped[str] = mapped_column(String(100), unique=True, nullable=False, index=True)
-    email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
+    email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
     phone: Mapped[Optional[str]] = mapped_column(String(20), unique=True)
     password_hash: Mapped[str] = mapped_column(String(500), nullable=False)
     image: Mapped[Optional[str]] = mapped_column(String(500), default="default.svg")
@@ -61,6 +65,10 @@ class User(Base, TimestampMixin):
     is_creator: Mapped[bool] = mapped_column(Boolean, default=False)
     creator_bio: Mapped[Optional[str]] = mapped_column(Text)
     creator_approved: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Entitlement tier for creator premium features: free | pro | organisation.
+    # Set by an admin (or, later, by a billing webhook). Never trusted from the client.
+    creator_plan: Mapped[str] = mapped_column(String(20), default="free", server_default="free", nullable=False)
+    creator_plan_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     bank_name: Mapped[Optional[str]] = mapped_column(String(100))
     bank_account_number: Mapped[Optional[str]] = mapped_column(String(20))
     bank_account_name: Mapped[Optional[str]] = mapped_column(String(200))

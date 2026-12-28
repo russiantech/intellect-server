@@ -39,7 +39,7 @@ from sqlalchemy import (
     ForeignKey,
 )
 from sqlalchemy.orm import relationship, Mapped, mapped_column
-from sqlalchemy import Enum as SAEnum, func
+from sqlalchemy import Enum as SAEnum, func, text
 
 from app.enums import (
     CourseStatus, CourseLevel, ContentType, PaymentType,
@@ -186,6 +186,8 @@ class Course(Base, TimestampMixin):
 
     # ── Revenue split (override platform default) ─────────────────────────────
     creator_pct:  Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    # Days after purchase during which the creator offers refunds; earnings clear after this. NULL = platform default.
+    refund_window_days: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     platform_pct: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
 
     # ── Approval ─────────────────────────────────────────────────────────────
@@ -370,6 +372,15 @@ class LearningPath(Base, TimestampMixin):
     title:       Mapped[str]           = mapped_column(String(255), unique=True, nullable=False)
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     thumbnail:   Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    # Creator/organisation that owns this path (NULL = platform/admin path). Premium feature.
+    owner_id:    Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    # Revenue-split override (same semantics as Course.creator_pct); NULL = brand default.
+    creator_pct:  Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    # Days after purchase during which the creator offers refunds; earnings clear after this. NULL = platform default.
+    refund_window_days: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    platform_pct: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    # Admin approval gate for creator-owned paths. Existing/platform paths default to approved.
+    is_approved: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"), nullable=False)
     slug:        Mapped[Optional[str]] = mapped_column(String(300), unique=True, nullable=True)
 
     # ── Learning Details ─────────────────────────────────────────────────────
@@ -495,6 +506,7 @@ class Certificate(Base, TimestampMixin):
 
     id:          Mapped[int]           = mapped_column(Integer, primary_key=True, autoincrement=True)
     cert_number: Mapped[str]           = mapped_column(String(100), unique=True, nullable=False)
+    issued_by_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     cert_url:    Mapped[Optional[str]] = mapped_column(String(500))
     status:      Mapped[str]           = mapped_column(SAEnum(CertStatus), default=CertStatus.issued)
     issued_at:   Mapped[datetime]      = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -503,6 +515,7 @@ class Certificate(Base, TimestampMixin):
     course_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("courses.id"),        nullable=True)
     path_id:   Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("learning_paths.id"), nullable=True)
 
-    user:   Mapped["User"]              = relationship("User",   back_populates="certificates")
+    user:   Mapped["User"]              = relationship("User",   back_populates="certificates", foreign_keys=[user_id])
+    issued_by: Mapped[Optional["User"]] = relationship("User", foreign_keys=[issued_by_id])
     course: Mapped[Optional["Course"]]  = relationship("Course", back_populates="certificates")
 

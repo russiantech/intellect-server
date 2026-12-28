@@ -192,6 +192,48 @@ async def get_public_profile(username: str, db: Session = Depends(get_db)):
     return result
 
 
+@router.get("/public/{username}/courses")
+async def get_public_profile_courses(username: str, db: Session = Depends(get_db)):
+    """
+    Published courses a creator/instructor has built or teaches (approved tutor
+    assignments). Public, cached 10 min. Students get an empty list so this can
+    never be used to enumerate learner activity.
+    """
+    from app.models.misc import TutorAssignment
+    from app.enums import TutorAssignmentStatus
+    from app.utils.public_cards import published_courses_query, course_cards
+
+    cache_key = f"users:public:{username.lower()}:courses"
+    hit = cache.get(cache_key)
+    if hit is not None:
+        return hit
+
+    user = db.query(User).filter(User.username == username, User.is_active == True).first()  # noqa: E712
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    result = {"items": [], "total": 0}
+    if {r.name for r in user.roles} & PUBLIC_INSTRUCTOR_ROLES:
+        assigned = (
+            db.query(TutorAssignment.course_id)
+            .filter(
+                TutorAssignment.tutor_id == user.id,
+                TutorAssignment.status == TutorAssignmentStatus.approved,
+                TutorAssignment.course_id.isnot(None),
+            )
+        )
+        courses = (
+            published_courses_query(db)
+            .filter(or_(Course.creator_id == user.id, Course.id.in_(assigned)))
+            .order_by(Course.featured.desc(), Course.created_at.desc())
+            .limit(60)
+            .all()
+        )
+        result = {"items": course_cards(db, courses), "total": len(courses)}
+    cache.set(cache_key, result, ttl=_PUBLIC_PROFILE_TTL)
+    return result
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # AUTHENTICATED USER ENDPOINTS
 # ═══════════════════════════════════════════════════════════════════════════════

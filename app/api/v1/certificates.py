@@ -4,11 +4,11 @@ Certificate API routes — download, generate PDF
 from pathlib import Path
 import tempfile, os
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import FileResponse, RedirectResponse
-from sqlalchemy.orm import Session
+from fastapi.responses import FileResponse, RedirectResponse, Response
+from sqlalchemy.orm import Session, joinedload
 
 from app.db.database import get_db
-from app.models import Certificate, User, Course
+from app.models import Certificate, User, Course, LearningPath
 from app.enums import CertStatus
 from app.api.deps.auth import get_current_user, require_admin
 from app.services.certificate_service import generate_certificate_pdf
@@ -16,6 +16,74 @@ from app.services.storage import upload_file
 from app.core.config import get_app_config
 
 router = APIRouter(prefix="/certificates", tags=["Certificates"])
+
+
+# ── Additions: broader (still private) download access, streamed PDF, public verification ──
+def _may_download(c: Certificate, user: User, db: Session) -> bool:
+    """Holder, whoever issued it, the course creator / path owner, or an admin."""
+    if user.is_admin() or c.user_id == user.id or c.issued_by_id == user.id:
+        return True
+    if c.course_id:
+        course = db.query(Course).filter(Course.id == c.course_id).first()
+        if course and course.creator_id == user.id:
+            return True
+    if c.path_id:
+        p = db.query(LearningPath).filter(LearningPath.id == c.path_id).first()
+        if p and p.owner_id == user.id:
+            return True
+    return False
+
+
+def _cert_title(c: Certificate, db: Session) -> str:
+    if c.course_id:
+        course = db.query(Course).filter(Course.id == c.course_id).first()
+        if course:
+            return course.title
+    if c.path_id:
+        p = db.query(LearningPath).filter(LearningPath.id == c.path_id).first()
+        if p:
+            return p.title
+    return "Course Completion"
+
+
+@router.get("/{cert_id}/pdf", summary="Download the certificate PDF (holder, issuer, creator or admin)")
+async def certificate_pdf(cert_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Streams the PDF itself (no redirect), so the browser can save it from an authenticated request."""
+    cert = db.query(Certificate).filter(Certificate.id == cert_id).first()
+    if not cert or not _may_download(cert, user, db):
+        raise HTTPException(status_code=404, detail="Certificate not found")
+    if cert.status != CertStatus.issued and not user.is_admin():
+        raise HTTPException(status_code=400, detail="Certificate is not active")
+    cfg = get_app_config()
+    owner = db.query(User).filter(User.id == cert.user_id).first()
+    issuer = db.query(User).filter(User.id == cert.issued_by_id).first() if cert.issued_by_id else None
+    course = db.query(Course).filter(Course.id == cert.course_id).first() if cert.course_id else None
+    instructor = (issuer.name if issuer else None) or (course.creator.name if course and course.creator else None)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        filename = generate_certificate_pdf(
+            student_name=owner.name or owner.username, course_title=_cert_title(cert, db),
+            cert_number=cert.cert_number, issued_date=cert.issued_at, instructor_name=instructor,
+            platform_name=cfg.general_config.site_name, output_dir=tmp_dir)
+        if not filename:
+            raise HTTPException(status_code=500, detail="PDF generation failed")
+        data = (Path(tmp_dir) / filename).read_bytes()
+    return Response(data, media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="Certificate_{cert.cert_number}.pdf"', "Cache-Control": "private, no-store"})
+
+
+@router.get("/verify/{cert_number}", summary="Public: confirm a certificate is genuine")
+async def verify_certificate(cert_number: str, db: Session = Depends(get_db)):
+    """Only what a verifier needs: holder name, what it was for, who issued it, when, and whether it is still valid."""
+    c = db.query(Certificate).options(joinedload(Certificate.user), joinedload(Certificate.issued_by)).filter(
+        Certificate.cert_number == cert_number).first()
+    if not c:
+        raise HTTPException(status_code=404, detail="Certificate not found")
+    return {
+        "cert_number": c.cert_number, "valid": c.status == CertStatus.issued,
+        "holder": (c.user.name or c.user.username) if c.user else None, "title": _cert_title(c, db),
+        "issued_by": (c.issued_by.name or c.issued_by.username) if c.issued_by else get_app_config().general_config.site_name,
+        "issued_at": c.issued_at,
+    }
 
 
 # @router.get("/{cert_id}/download")

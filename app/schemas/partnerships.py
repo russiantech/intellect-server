@@ -28,3 +28,6 @@ class PartnershipUpdate(BaseModel):
     course_ids: Optional[List[int]] = None
     path_ids: Optional[List[int]] = None
     contract_end: Optional[datetime] = None
+    about: Optional[str] = None
+    website: Optional[str] = None
+    is_public: Optional[bool] = None

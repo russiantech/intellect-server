@@ -4,11 +4,11 @@ from typing import Optional
 from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session, joinedload, subqueryload
-from sqlalchemy import func
+from sqlalchemy import func, or_
 
 from app.db.database import get_db
-from app.models import Course, Enrollment, Payment, User, TeamRequest
-from app.models.payments import PaymentStatus
+from app.models import Course, Enrollment, Payment, User, TeamRequest, LearningPath
+from app.models.payments import PaymentStatus, PathEnrollment
 from app.models.misc import TeamRequestStatus
 from app.schemas import TeamRequestCreate, SuccessResponse
 from app.api.deps.auth import get_current_verified_user, require_creator_or_admin
@@ -116,6 +116,18 @@ async def creator_analytics(
     total_enrollments = 0
     total_earnings = 0.0
     month_earnings = 0.0
+
+    # Paths the creator owns earn through the same Payment.creator_amount ledger as courses.
+    my_path_ids = [row[0] for row in db.query(LearningPath.id).filter(LearningPath.owner_id == user.id).all()]
+    if my_path_ids:
+        total_enrollments += db.query(PathEnrollment).filter(PathEnrollment.path_id.in_(my_path_ids)).count()
+        total_earnings += db.query(func.sum(Payment.creator_amount)).filter(
+            Payment.path_id.in_(my_path_ids), Payment.tx_status == PaymentStatus.successful,
+        ).scalar() or 0.0
+        month_earnings += db.query(func.sum(Payment.creator_amount)).filter(
+            Payment.path_id.in_(my_path_ids), Payment.tx_status == PaymentStatus.successful,
+            Payment.created_at >= month_start,
+        ).scalar() or 0.0
 
     if my_course_ids:
         total_enrollments = db.query(Enrollment).filter(
@@ -251,13 +263,14 @@ async def creator_earnings(
     db: Session = Depends(get_db),
 ):
     my_course_ids = [c.id for c in db.query(Course).filter(Course.creator_id == user.id).all()]
-    if not my_course_ids:
+    my_path_ids = [row[0] for row in db.query(LearningPath.id).filter(LearningPath.owner_id == user.id).all()]
+    if not my_course_ids and not my_path_ids:
         return {"payments": [], "total": 0}
 
     payments = db.query(Payment).filter(
-        Payment.course_id.in_(my_course_ids),
+        or_(Payment.course_id.in_(my_course_ids), Payment.path_id.in_(my_path_ids)),
         Payment.tx_status == PaymentStatus.successful,
-    ).options(joinedload(Payment.course)).order_by(Payment.created_at.desc()).all()
+    ).options(joinedload(Payment.course), joinedload(Payment.path)).order_by(Payment.created_at.desc()).all()
 
     return {
         "payments": [
@@ -265,6 +278,7 @@ async def creator_earnings(
                 "id": p.id, "amount": p.amount, "creator_amount": p.creator_amount,
                 "platform_amount": p.platform_amount, "currency": p.currency,
                 "course": {"id": p.course.id, "title": p.course.title} if p.course else None,
+                "path": {"id": p.path.id, "title": p.path.title} if p.path else None,
                 "created_at": p.created_at,
             }
             for p in payments

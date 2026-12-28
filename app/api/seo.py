@@ -36,6 +36,7 @@ _STATIC_PAGES: List[Tuple[str, str, str]] = [
     ("/explore", "daily", "0.9"),
     ("/paths", "weekly", "0.8"),
     ("/instructors", "weekly", "0.7"),
+    ("/agencies", "weekly", "0.6"),
     ("/about", "monthly", "0.5"),
     ("/terms", "yearly", "0.3"),
     ("/privacy", "yearly", "0.3"),
@@ -92,6 +93,15 @@ def _build(db: Session) -> str:
         .all()
     ):
         out.append(_entry(f"{base}/instructors/{username}", upd, "weekly", "0.6"))
+
+    from app.models.misc import Partnership, PartnershipStatus
+    for slug, upd in (
+        db.query(Partnership.slug, Partnership.updated_at)
+        .filter(Partnership.is_public == True, Partnership.status == PartnershipStatus.active,  # noqa: E712
+                Partnership.slug.isnot(None))
+        .all()
+    ):
+        out.append(_entry(f"{base}/agencies/{slug}", upd, "weekly", "0.6"))
 
     # Category landing pages are query-driven on the SPA (/explore?category=slug)
     for slug, upd in (

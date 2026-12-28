@@ -71,3 +71,19 @@ partner_path_assoc = Table(
 
 
 
+
+
+# Explicit invitees for sessions whose audience is "selected" (or extra guests on any session).
+schedule_invitees = Table(
+    "schedule_invitees", Base.metadata,
+    Column("schedule_id", Integer, ForeignKey("schedules.id", ondelete="CASCADE"), primary_key=True),
+    Column("user_id", Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
+)
+
+
+# One like per enrolled learner per course.
+course_likes = Table(
+    "course_likes", Base.metadata,
+    Column("user_id", Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
+    Column("course_id", Integer, ForeignKey("courses.id", ondelete="CASCADE"), primary_key=True),
+)

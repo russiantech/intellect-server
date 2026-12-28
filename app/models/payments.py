@@ -9,7 +9,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import relationship, Mapped, mapped_column
 from sqlalchemy.sql import func
-from sqlalchemy import Enum as SAEnum
+from sqlalchemy import Enum as SAEnum, text
 import enum
 
 from app.db.database import Base
@@ -49,6 +49,7 @@ class Payment(Base, TimestampMixin):
     # Revenue split
     creator_amount: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     platform_amount: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    refund_window_days: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # snapshot at purchase
     user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False)
     course_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("courses.id"), nullable=True)
     path_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("learning_paths.id"), nullable=True)
@@ -56,6 +57,7 @@ class Payment(Base, TimestampMixin):
     metadata_json: Mapped[Optional[dict]] = mapped_column(JSON)
     user: Mapped["User"] = relationship("User", back_populates="payments")
     course: Mapped[Optional["Course"]] = relationship("Course", back_populates="payments")
+    path: Mapped[Optional["LearningPath"]] = relationship("LearningPath", foreign_keys="Payment.path_id")
 
 
 class Enrollment(Base, TimestampMixin):
@@ -109,3 +111,47 @@ class Discount(Base, TimestampMixin):
     course_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("courses.id"), nullable=True)
     path_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("learning_paths.id"), nullable=True)
     course: Mapped[Optional["Course"]] = relationship("Course", back_populates="discounts")
+
+
+class PayoutAccount(Base, TimestampMixin):
+    """A creator's verified bank account and payout preferences (one per user)."""
+    __tablename__ = "payout_accounts"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id", ondelete="CASCADE"), unique=True, nullable=False)
+    bank_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    bank_code: Mapped[str] = mapped_column(String(20), nullable=False)
+    account_number: Mapped[str] = mapped_column(String(20), nullable=False)
+    account_name: Mapped[str] = mapped_column(String(200), nullable=False)      # as resolved by the bank
+    recipient_code: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    is_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    bank_changed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    auto_payout: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
+    frozen: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
+    frozen_reason: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+
+
+class Payout(Base, TimestampMixin):
+    """A withdrawal. Balance = cleared earnings minus payouts that are not failed/rejected/cancelled."""
+    __tablename__ = "payouts"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    amount: Mapped[float] = mapped_column(Float, nullable=False)
+    currency: Mapped[str] = mapped_column(String(10), default="NGN", nullable=False)
+    # held (awaiting admin) | processing | paid | failed | rejected
+    status: Mapped[str] = mapped_column(String(20), default="processing", nullable=False, index=True)
+    source: Mapped[str] = mapped_column(String(10), default="manual", nullable=False)   # manual | auto
+    reference: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+    transfer_code: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    hold_reason: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    failure_reason: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    bank_snapshot: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    decided_by_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
+    paid_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class PlatformSetting(Base):
+    """Admin-editable key/value overrides (e.g. payout rules). Env vars remain the defaults."""
+    __tablename__ = "platform_settings"
+    key: Mapped[str] = mapped_column(String(80), primary_key=True)
+    value: Mapped[str] = mapped_column(String(200), nullable=False)
+    updated_by_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)

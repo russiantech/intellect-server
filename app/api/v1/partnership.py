@@ -30,8 +30,22 @@ def _partner_dict(p: Partnership) -> dict:
             for pa in p.paths
         ],
         "student_count": len(p.students),
+        "slug": p.slug, "about": p.about, "website": p.website, "is_public": p.is_public,
         "created_at": p.created_at,
     }
+
+
+def _unique_agency_slug(db: Session, name: str, exclude_id: Optional[int] = None) -> str:
+    from slugify import slugify
+    base = slugify(name)[:140] or "agency"
+    slug, n = base, 2
+    while True:
+        q = db.query(Partnership.id).filter(Partnership.slug == slug)
+        if exclude_id:
+            q = q.filter(Partnership.id != exclude_id)
+        if not q.first():
+            return slug
+        slug, n = f"{base}-{n}", n + 1
 
 
 @router.get("/", dependencies=[Depends(require_admin)])
@@ -134,12 +148,24 @@ async def update_partnership(
     for k, v in payload.model_dump(exclude_none=True, exclude={"course_ids", "path_ids"}).items():
         setattr(p, k, v)
 
+    if payload.website:
+        w = payload.website.strip()
+        if not w.lower().startswith(("http://", "https://")):
+            if "://" in w:
+                raise HTTPException(status_code=400, detail="Website must be an http(s) URL")
+            w = "https://" + w
+        p.website = w
+    if not p.slug and (payload.is_public or p.is_public):
+        p.slug = _unique_agency_slug(db, p.org_name, p.id)
+
     if payload.course_ids is not None:
         p.courses = db.query(Course).filter(Course.id.in_(payload.course_ids)).all()
     if payload.path_ids is not None:
         p.paths = db.query(LearningPath).filter(LearningPath.id.in_(payload.path_ids)).all()
 
     db.commit()
+    from app.core.performance.cache_config import cache
+    cache.invalidate("agencies:")
     return SuccessResponse(message="Partnership updated")
 
 
