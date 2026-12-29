@@ -213,6 +213,8 @@ setup_exception_handlers(app)  # ← Only 1 argument: app
 from app.core.performance.middleware import (
     ResponseCacheMiddleware, StaticCacheMiddleware, TimingMiddleware,
 )
+from app.core.media import MediaUrlMiddleware
+app.add_middleware(MediaUrlMiddleware)   # innermost: cached bodies already carry full media URLs
 app.add_middleware(StaticCacheMiddleware)
 app.add_middleware(
     ResponseCacheMiddleware,

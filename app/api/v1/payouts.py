@@ -195,6 +195,14 @@ class SettingsIn(BaseModel):
     new_creator_limit: Optional[float] = Field(None, ge=0)
     auto_payouts_enabled: Optional[bool] = None
     auto_payouts_interval_minutes: Optional[int] = Field(None, ge=15, le=10080)
+    plan_pro_monthly: Optional[float] = Field(None, ge=0, le=10_000_000)
+    plan_pro_yearly: Optional[float] = Field(None, ge=0, le=100_000_000)
+    plan_organisation_monthly: Optional[float] = Field(None, ge=0, le=10_000_000)
+    plan_organisation_yearly: Optional[float] = Field(None, ge=0, le=100_000_000)
+    plan_pro_monthly_usd: Optional[float] = Field(None, ge=0, le=100_000)
+    plan_pro_yearly_usd: Optional[float] = Field(None, ge=0, le=1_000_000)
+    plan_organisation_monthly_usd: Optional[float] = Field(None, ge=0, le=100_000)
+    plan_organisation_yearly_usd: Optional[float] = Field(None, ge=0, le=1_000_000)
 
 
 @router.get("/admin/settings")

@@ -350,6 +350,7 @@ async def mark_topic_complete(
         enrollment.status = EnrollmentStatus.completed
         enrollment.completed_at = now
         cert = await _issue_certificate(user, topic.course_id, None, db)
+        _progress_paths(user, topic.course_id, now, db)
 
     db.commit()
 
@@ -391,6 +392,32 @@ async def check_throttle_status(
     }
 
 
+def _progress_paths(user: User, course_id: int, now, db: Session) -> None:
+    """After a course is completed, update the learner's path progress and issue the path certificate once every course in it is done."""
+    pes = db.query(PathEnrollment).options(joinedload(PathEnrollment.path)).filter(
+        PathEnrollment.user_id == user.id, PathEnrollment.completed_at.is_(None)).all()
+    for pe in pes:
+        path = pe.path
+        required = {c.id for c in (path.courses if path else []) if not getattr(c, "is_deleted", False)}
+        if course_id not in required:
+            continue
+        done = {r[0] for r in db.query(Enrollment.course_id).filter(
+            Enrollment.user_id == user.id, Enrollment.course_id.in_(required),
+            Enrollment.completed_at.isnot(None))}
+        done.add(course_id)
+        pe.progress_pct = round(len(done & required) / len(required) * 100, 1)
+        if required <= done:
+            pe.status = EnrollmentStatus.completed
+            pe.completed_at = now
+            exists = db.query(Certificate.id).filter(
+                Certificate.user_id == user.id, Certificate.path_id == pe.path_id,
+                Certificate.course_id.is_(None)).first()
+            if not exists:
+                db.add(Certificate(cert_number=f"ILT-{_uuid.uuid4().hex[:12].upper()}", user_id=user.id,
+                                   course_id=None, path_id=pe.path_id, issued_by_id=path.owner_id if path else None,
+                                   status=CertStatus.issued))
+
+
 async def _issue_certificate(user: User, course_id: int, path_id: Optional[int], db: Session):
     existing = db.query(Certificate).filter(
         Certificate.user_id == user.id,
@@ -417,12 +444,17 @@ async def my_certificates(
     certs = db.query(Certificate).filter(
         Certificate.user_id == user.id, Certificate.status == CertStatus.issued,
     ).options(joinedload(Certificate.course)).all()
+    path_titles = {}
+    pids = {c.path_id for c in certs if c.path_id and not c.course_id}
+    if pids:
+        path_titles = {p.id: p.title for p in db.query(LearningPath.id, LearningPath.title).filter(LearningPath.id.in_(pids))}
     return [
         {
             "id": c.id, "cert_number": c.cert_number, "cert_url": c.cert_url,
             "issued_at": c.issued_at, "status": c.status,
             "course_id": c.course_id, "path_id": c.path_id,
             "course": {"id": c.course.id, "title": c.course.title, "slug": c.course.slug} if c.course else None,
+            "path": {"id": c.path_id, "title": path_titles.get(c.path_id)} if (c.path_id and not c.course_id) else None,
         }
         for c in certs
     ]

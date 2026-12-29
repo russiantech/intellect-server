@@ -687,6 +687,7 @@ async def review_team_request(
     if not req:
         raise HTTPException(status_code=404, detail="Team request not found")
 
+    was_approved = req.status == TeamRequestStatus.approved
     req.status = TeamRequestStatus.approved if payload.approved else TeamRequestStatus.rejected
     req.reviewed_by_id = admin.id
     req.reviewed_at = datetime.now(timezone.utc)
@@ -711,6 +712,15 @@ async def review_team_request(
             req.user.email, req.user.name or req.user.username, req.requested_role,
         )
     elif not payload.approved and req.user:
+        # Disabling a request that was approved earlier takes the access back again.
+        # Staff roles are never touched here, and nothing the user created is deleted.
+        if was_approved and req.requested_role not in ("admin", "super_admin", "student") and req.user.id != admin.id:
+            held = [r for r in req.user.roles if r.name == req.requested_role]
+            for r in held:
+                req.user.roles.remove(r)
+            if req.requested_role == "creator":
+                req.user.is_creator = False
+                req.user.creator_approved = False
         background_tasks.add_task(
             send_team_request_rejected,
             req.user.email, req.user.name or req.user.username,
@@ -871,26 +881,21 @@ async def list_schedules(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    q = db.query(Schedule).filter(Schedule.is_active == True)
+    """Admins/tutors see everything; everyone else only sessions they are entitled to (course, path, open, invited)."""
+    from app.api.v1.attendance import _present, _is_schedule_staff, _can_access
+    q = db.query(Schedule).filter(Schedule.is_active == True)  # noqa: E712
     if course_id:
         q = q.filter(Schedule.course_id == course_id)
-    if not user.is_admin() and not user.has_role("tutor"):
-        # Students see schedules for enrolled courses
-        enrolled_ids = [e.course_id for e in db.query(Enrollment).filter(
-            Enrollment.user_id == user.id
-        ).all()]
-        q = q.filter(Schedule.course_id.in_(enrolled_ids))
-    schedules = q.order_by(Schedule.start_time.asc()).all()
-    return [
-        {
-            "id": s.id, "title": s.title, "description": s.description,
-            "start_time": s.start_time, "end_time": s.end_time,
-            "meeting_link": s.meeting_link, "recording_url": s.recording_url,
-            "is_recurring": s.is_recurring, "course_id": s.course_id,
-            "tutor_id": s.tutor_id,
-        }
-        for s in schedules
-    ]
+    schedules = q.order_by(Schedule.start_time.asc()).limit(500).all()
+    privileged = user.is_admin() or user.has_role("tutor")
+    out = []
+    for s in schedules:
+        staff = privileged or _is_schedule_staff(s, user, db)
+        ok = staff or _can_access(s, user, db)
+        if not ok:
+            continue
+        out.append(_present(s, staff, True))
+    return out
 
 
 @router.post("/schedules/{schedule_id}/attendance", dependencies=[Depends(require_admin)])
@@ -972,9 +977,13 @@ async def admin_list_certificates(
     if course_id:
         q = q.filter(Certificate.course_id == course_id)
     certs = q.options(joinedload(Certificate.user), joinedload(Certificate.course)).all()
+    from app.models import LearningPath
+    pids = {c.path_id for c in certs if c.path_id and not c.course_id}
+    ptitle = {r.id: r.title for r in db.query(LearningPath.id, LearningPath.title).filter(LearningPath.id.in_(pids))} if pids else {}
     return [
         {
             "id": c.id, "cert_number": c.cert_number, "status": c.status,
+            "path": {"id": c.path_id, "title": ptitle.get(c.path_id)} if (c.path_id and not c.course_id) else None,
             "issued_at": c.issued_at,
             "user": {
                 "id": c.user.id, "name": c.user.name, "email": c.user.email,

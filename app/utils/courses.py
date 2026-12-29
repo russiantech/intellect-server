@@ -637,6 +637,7 @@ def _course_dict(
         "thumbnail":                 _absolute_url(course.thumbnail, "courses/thumbnails"),
         "preview_video":             _absolute_url(course.preview_video, "courses/previews"),
         **_pricing_fields(course),
+        "currency":                  getattr(course, "currency", None) or "NGN",
         "subscription_installments": course.subscription_installments,
         "lang":                      course.lang,
         "duration_weeks":            course.duration_weeks,

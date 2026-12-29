@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from app.models import Certificate, Course, Enrollment, LearningPath, User
 from app.models.misc import Partnership, PartnerStudent, PathCollabRequest
 from app.models.payments import PathEnrollment
+from app.services import payouts as payout_svc
 from app.services.revenue import get_revenue_split
 from app.schemas import SuccessResponse
 
@@ -35,8 +36,114 @@ logger = logging.getLogger(__name__)
 
 # ── Plan ──────────────────────────────────────────────────────────────────────
 @router.get("/plan")
-async def my_plan(user: User = Depends(require_creator_or_admin)):
-    return describe(user)
+async def my_plan(user: User = Depends(require_creator_or_admin), db: Session = Depends(get_db),
+                  gw=Depends(payout_svc.get_gateway)):
+    from datetime import datetime, timedelta, timezone
+    from app.models.payments import Payment, PaymentStatus
+    from app.services import plans as plan_svc
+    # Self-heal: a payment made but not yet confirmed (closed tab, slow callback) is reconciled here.
+    since = datetime.now(timezone.utc) - timedelta(days=7)
+    pending = db.query(Payment).filter(
+        Payment.user_id == user.id, Payment.payment_type == plan_svc.PLAN_TYPE,
+        Payment.tx_status == PaymentStatus.pending, Payment.created_at >= since,
+    ).order_by(Payment.created_at.desc()).limit(3).all()
+    for pay in pending:
+        try:
+            await verify_plan_payment(db, pay, gw)
+        except Exception:  # never block the page on a gateway hiccup
+            db.rollback()
+    if pending:
+        db.refresh(user)
+    d = describe(user)
+    # Additive: what can be bought, so the UI can offer a subscribe button.
+    d["catalog"] = plan_svc.catalog(db)
+    d["is_admin"] = user.is_admin()
+    return d
+
+
+class PlanCheckout(BaseModel):
+    plan: str
+    period: str = "monthly"
+    currency: str = "NGN"
+
+
+class PlanVerify(BaseModel):
+    reference: str = Field(..., min_length=4, max_length=200)
+
+
+@router.post("/plan/checkout")
+async def plan_checkout(
+    payload: PlanCheckout,
+    user: User = Depends(require_creator_or_admin),
+    db: Session = Depends(get_db),
+    gw=Depends(payout_svc.get_gateway),
+):
+    """Start a Paystack payment for a creator plan. Activation happens on verify / webhook."""
+    from app.core.config import get_app_config
+    from app.models.payments import Payment, PaymentStatus
+    from app.services import plans as plan_svc
+
+    if payload.plan not in plan_svc.SELLABLE:
+        raise HTTPException(400, "Unknown plan")
+    if payload.period not in plan_svc.PERIOD_DAYS:
+        raise HTTPException(400, "Unknown billing period")
+    cur = (payload.currency or "NGN").upper()
+    if cur not in plan_svc.CURRENCIES:
+        raise HTTPException(400, "Unsupported currency")
+    amount = plan_svc.price(payout_svc.settings(db), payload.plan, payload.period, cur)
+    if amount <= 0:
+        raise HTTPException(400, "This plan is not available for purchase right now")
+    ref = f"PLN-{uuid.uuid4().hex[:16].upper()}"
+    meta = {"type": plan_svc.PLAN_TYPE, "plan": payload.plan, "period": payload.period, "currency": cur,
+            "days": plan_svc.PERIOD_DAYS[payload.period]}
+    callback = f"{get_app_config().hosting_config.frontend_url.rstrip('/')}/creator/plan"
+    init = await gw.initialize(user.email, amount, ref, callback, meta, currency=cur)
+    db.add(Payment(
+        tx_ref=ref, tx_status=PaymentStatus.pending, amount=amount, currency=cur,
+        provider="paystack", payment_type=plan_svc.PLAN_TYPE,
+        creator_amount=None, platform_amount=amount, user_id=user.id, metadata_json=meta,
+    ))
+    db.commit()
+    return {"authorization_url": init.get("authorization_url"), "reference": ref, "amount": amount, "currency": cur}
+
+
+async def verify_plan_payment(db: Session, payment, gw) -> dict:
+    """Confirm with the gateway and activate. Safe to call repeatedly."""
+    from app.models.payments import PaymentStatus
+    from app.services import plans as plan_svc
+    if (payment.metadata_json or {}).get("activated"):
+        return {"paid": True, "activated": True}
+    data = await gw.verify(payment.tx_ref)
+    if data.get("status") != "success":
+        if data.get("status") in ("failed", "abandoned"):
+            payment.tx_status = PaymentStatus.failed
+            db.commit()
+        return {"paid": False, "activated": False, "status": data.get("status")}
+    if data.get("currency") and str(data["currency"]).upper() != (payment.currency or "NGN").upper():
+        raise HTTPException(409, "Payment currency did not match the plan; contact support")
+    payment.tx_id = str(data.get("id", ""))
+    ok = plan_svc.activate(db, payment, paid_amount=float(data.get("amount", 0)) / 100.0)
+    db.commit()
+    if not ok and not (payment.metadata_json or {}).get("activated"):
+        raise HTTPException(409, "Payment amount did not match the plan price; contact support")
+    return {"paid": True, "activated": True}
+
+
+@router.post("/plan/verify")
+async def plan_verify(
+    payload: PlanVerify,
+    user: User = Depends(require_creator_or_admin),
+    db: Session = Depends(get_db),
+    gw=Depends(payout_svc.get_gateway),
+):
+    from app.models.payments import Payment
+    from app.services import plans as plan_svc
+    pay = db.query(Payment).filter(Payment.tx_ref == payload.reference, Payment.user_id == user.id).first()
+    if not pay or not plan_svc.is_plan_payment(pay):
+        raise HTTPException(404, "Transaction not found")
+    res = await verify_plan_payment(db, pay, gw)
+    db.refresh(user)
+    return {**res, "plan": describe(user)}
 
 
 # ── Certificates ──────────────────────────────────────────────────────────────
@@ -61,7 +168,8 @@ def _can_issue_for(user: User, course: Course, student: User, db: Session) -> bo
 def _cert_dict(c: Certificate) -> dict:
     return {
         "id": c.id, "cert_number": c.cert_number, "status": c.status, "issued_at": c.issued_at,
-        "course_id": c.course_id,
+        "course_id": c.course_id, "path_id": c.path_id,
+        "title": c.course.title if c.course else None,
         "student": {"id": c.user.id, "name": c.user.name, "username": c.user.username} if c.user else None,
     }
 

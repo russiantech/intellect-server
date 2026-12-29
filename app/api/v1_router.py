@@ -46,6 +46,7 @@ from app.api.v1.creator import router as creator_router
 from app.api.v1.partnership import router as partnership_router
 from app.api.v1.agencies import router as agencies_router
 from app.api.v1.creator_premium import router as creator_premium_router
+from app.api.v1.signatures import router as signatures_router
 from app.api.v1.payouts import router as payouts_router
 from app.api.v1.community import router as community_router
 from app.api.v1.messaging import router as messaging_router, notif_router
@@ -78,6 +79,7 @@ v1_router.include_router(creator_router)
 v1_router.include_router(partnership_router)
 v1_router.include_router(agencies_router)
 v1_router.include_router(creator_premium_router)
+v1_router.include_router(signatures_router)
 v1_router.include_router(payouts_router)
 v1_router.include_router(community_router)
 

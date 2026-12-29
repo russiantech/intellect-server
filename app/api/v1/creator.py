@@ -1,4 +1,5 @@
 # v2
+import functools
 import logging
 from typing import Optional
 from datetime import datetime, timezone, timedelta
@@ -12,6 +13,7 @@ from app.models.payments import PaymentStatus, PathEnrollment
 from app.models.misc import TeamRequestStatus
 from app.schemas import TeamRequestCreate, SuccessResponse
 from app.api.deps.auth import get_current_verified_user, require_creator_or_admin
+from app.core.performance.cache_config import cache
 
 router = APIRouter(prefix="/creator", tags=["Creator"])
 logger = logging.getLogger(__name__)
@@ -64,7 +66,29 @@ async def my_team_requests(
     ]
 
 
+def user_cached(name: str, ttl: int = 30):
+    """Short per-user response cache for dashboard reads (each is several DB round-trips).
+    Keyed by user id + query params, so one creator never sees another's data."""
+    def deco(fn):
+        @functools.wraps(fn)
+        async def wrapper(*a, **kw):
+            u = kw.get("user")
+            if u is None:
+                return await fn(*a, **kw)
+            params = {k: v for k, v in kw.items() if k not in ("user", "db")}
+            key = cache.make_key(f"creator:{name}:{u.id}", **params)
+            hit = cache.get(key)
+            if hit is not None:
+                return hit
+            res = await fn(*a, **kw)
+            cache.set(key, res, ttl)
+            return res
+        return wrapper
+    return deco
+
+
 @router.get("/my-courses")
+@user_cached("courses")
 async def creator_courses(
     user: User = Depends(require_creator_or_admin),
     db: Session = Depends(get_db),
@@ -100,6 +124,7 @@ async def creator_courses(
 
 
 @router.get("/analytics")
+@user_cached("analytics")
 async def creator_analytics(
     user: User = Depends(require_creator_or_admin),
     db: Session = Depends(get_db),
@@ -258,6 +283,7 @@ async def creator_students(
 
 
 @router.get("/earnings")
+@user_cached("earnings")
 async def creator_earnings(
     user: User = Depends(require_creator_or_admin),
     db: Session = Depends(get_db),

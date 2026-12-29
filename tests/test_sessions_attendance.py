@@ -98,3 +98,27 @@ def test_path_session_reaches_path_enrollees_and_informs_them(client, make, db):
     # someone else's path is off-limits
     thief = make.user("creator")
     assert client.post(f"{A}/schedules", json=_body(path_id=p.id), headers=H(thief)).status_code == 403
+
+
+def test_broken_stored_links_are_hidden_and_titles_returned(client, make, db):
+    from app.models import Schedule
+    creator = make.user("creator"); course = make.course(creator, title="Intro to Hacking")
+    st = make.user("student"); make.enroll(st, course)
+    sid = client.post(f"{A}/schedules", json=_body(course_id=course.id), headers=H(creator)).json()["id"]
+    row = db.get(Schedule, sid); row.meeting_link = "/api/v1/users/profile"; row.recording_url = "api/v1/x"; db.commit()
+    d = client.get(f"{A}/schedule/{sid}", headers=H(st)).json()
+    assert d["meeting_link"] is None and d["recording_url"] is None and d["link_invalid"] is True
+    assert d["course_title"] == "Intro to Hacking"
+    adm = client.get("/api/v1/admin/schedules", headers=H(st)).json()
+    assert adm[0]["course_title"] == "Intro to Hacking" and adm[0]["meeting_link"] is None
+    mine = client.get(f"{A}/sessions/mine", headers=H(st)).json()
+    assert mine[0]["course_title"] == "Intro to Hacking"
+
+
+def test_staff_can_edit_session_and_students_cannot(client, make):
+    creator, st = make.user("creator"), make.user("student")
+    course = make.course(creator); make.enroll(st, course)
+    sid = client.post(f"{A}/schedules", json=_body(course_id=course.id), headers=H(creator)).json()["id"]
+    r = client.put(f"{A}/schedules/{sid}", json={"title": "Renamed", "meeting_link": "meet.example.com/new"}, headers=H(creator))
+    assert r.status_code == 200 and r.json()["title"] == "Renamed" and r.json()["meeting_link"] == "https://meet.example.com/new"
+    assert client.put(f"{A}/schedules/{sid}", json={"title": "x"}, headers=H(st)).status_code == 403

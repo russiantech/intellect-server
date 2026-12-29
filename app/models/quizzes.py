@@ -495,7 +495,8 @@ class Schedule(Base, TimestampMixin):
     recording_visible: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"), nullable=False)
 
     invitees = relationship("User", secondary="schedule_invitees", lazy="select")
-    course = relationship("Course", back_populates="schedules")
+    course = relationship("Course", back_populates="schedules", lazy="selectin")
+    path = relationship("LearningPath", lazy="selectin")
     tutor  = relationship("User", back_populates="schedules_as_tutor", foreign_keys=[tutor_id])
     attendance_records: Mapped[List["AttendanceRecord"]] = relationship(
         "AttendanceRecord", back_populates="schedule")

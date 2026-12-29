@@ -554,6 +554,22 @@ def normalize_web_url(v: Optional[str]) -> Optional[str]:
     return "https://" + v.lstrip("/")
 
 
+def safe_web_url(v: Optional[str]) -> Optional[str]:
+    """Read-side guard for stored links: only absolute http(s) URLs with a real host are ever returned.
+
+    Legacy rows can hold relative junk (e.g. "/api/v1/users/profile"); rendered as a link the browser would
+    resolve it against the app's own origin. Those are hidden rather than shown as a broken Join button.
+    """
+    if not v:
+        return None
+    from urllib.parse import urlparse
+    try:
+        u = urlparse(v.strip())
+    except ValueError:
+        return None
+    return v.strip() if u.scheme in ("http", "https") and u.netloc and "." in u.netloc.split("@")[-1] else None
+
+
 class ScheduleCreate(BaseModel):
     title: str
     description: Optional[str] = None

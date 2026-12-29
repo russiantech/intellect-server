@@ -69,6 +69,8 @@ class User(Base, TimestampMixin):
     # Set by an admin (or, later, by a billing webhook). Never trusted from the client.
     creator_plan: Mapped[str] = mapped_column(String(20), default="free", server_default="free", nullable=False)
     creator_plan_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Processed transparent PNG (base64) used to sign certificates. Never returned to other users.
+    signature_b64: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     bank_name: Mapped[Optional[str]] = mapped_column(String(100))
     bank_account_number: Mapped[Optional[str]] = mapped_column(String(20))
     bank_account_name: Mapped[Optional[str]] = mapped_column(String(200))

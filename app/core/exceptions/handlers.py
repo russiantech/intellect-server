@@ -581,13 +581,21 @@ async def handle_http_exception(request: Request, exc: StarletteHTTPException) -
     else:
         _log_warning(exc, request, eid, exc.status_code)
     
-    return _error_response(
+    detail = exc.detail
+    message = detail.get("message") if isinstance(detail, dict) and detail.get("message") else str(detail)
+    resp = _error_response(
         status_code=exc.status_code,
-        message=str(exc.detail),
+        message=message,
         error_code=f"HTTP_{exc.status_code}",
         error_id=eid,
         request_id=_request_id(request),
     )
+    # Additive: also expose FastAPI's native `detail` (string or structured, e.g. plan_required)
+    # so clients can read either shape. Existing `message` consumers are unaffected.
+    import json as _json
+    body = _json.loads(resp.body)
+    body["detail"] = detail
+    return JSONResponse(status_code=exc.status_code, content=body, headers=getattr(exc, "headers", None))
 
 
 @register_handler(IntegrityError)

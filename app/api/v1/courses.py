@@ -420,6 +420,20 @@ async def get_lesson_assessments(
     return result
 
 
+def _overlay_enrollment(payload: dict, user: Optional[User], db: Session) -> dict:
+    """Fill is_enrolled / progress_pct for a signed-in user on top of the shared cached listing."""
+    if not user or not payload.get("items"):
+        return payload
+    ids = [i["id"] for i in payload["items"]]
+    mine = {e.course_id: e for e in db.query(Enrollment).filter(
+        Enrollment.user_id == user.id, Enrollment.course_id.in_(ids)).all()}
+    items = []
+    for i in payload["items"]:
+        e = mine.get(i["id"])
+        items.append({**i, "is_enrolled": e is not None, "progress_pct": e.progress_pct if e else 0.0})
+    return {**payload, "items": items}
+
+
 # ── PUBLIC BROWSE ─────────────────────────────────────────────────────────────
 # v2
 @router.get("/")
@@ -437,17 +451,25 @@ async def list_courses(
     db: Session = Depends(get_db),
     current_user: Optional[User] = Depends(optional_user),
 ):
-    # ── Cache check (anonymous only) ──────────────────────────────
-    cache_key: Optional[str] = None
-    if current_user is None:
-        cache_key = cache.make_key(
-            "courses:list",
-            page, per_page, search, category, level,
-            payment_type, featured, status, creator_id, sort,
-        )
-        hit = cache.get(cache_key)
-        if hit is not None:
-            return hit
+    # Only the public (published) catalogue is open to everyone. Drafts/archived are visible to admins, or to
+    # a creator looking at their own courses; anyone else is quietly shown the published catalogue.
+    if status and status != "published":
+        allowed = current_user is not None and (current_user.is_admin() or (creator_id and creator_id == current_user.id))
+        if not allowed:
+            status = "published"
+
+    # ── Cache check ───────────────────────────────────────────────
+    # The listing is identical for everyone except `is_enrolled` / `progress_pct`, so the shared
+    # payload is cached once and those two fields are filled in per request for signed-in users.
+    cache_key = cache.make_key(
+        "courses:list",
+        page, per_page, search, category, level,
+        payment_type, featured, status, creator_id, sort,
+    )
+    shared = status in (None, "published")          # non-public views are never shared through the cache
+    hit = cache.get(cache_key) if shared else None
+    if hit is not None:
+        return _overlay_enrollment(hit, current_user, db)
 
     # ── Build filtered query ──────────────────────────────────────
     # def _apply_filters(q):
@@ -593,7 +615,7 @@ async def list_courses(
 
     if total == 0:
         empty = {"items": [], "total": 0, "page": page, "per_page": per_page, "pages": 0}
-        if cache_key:
+        if shared:
             cache.set(cache_key, empty, ttl=300)
         return empty
 
@@ -624,7 +646,7 @@ async def list_courses(
             "per_page": per_page,
             "pages": (total + per_page - 1) // per_page,
         }
-        if cache_key:
+        if shared:
             cache.set(cache_key, partial, ttl=300)
         return partial
 
@@ -649,15 +671,7 @@ async def list_courses(
     course_ids = matching_ids
     
     # Pre-compute user's enrollments for all courses in one dict
-    enrollment_map = {}
-    if current_user:
-        enrollment_map = {
-            e.course_id: e 
-            for e in db.query(Enrollment).filter(
-                Enrollment.user_id == current_user.id,
-                Enrollment.course_id.in_(course_ids),
-            ).all()
-        }
+    enrollment_map = {}   # per-user fields are overlaid after caching (see _overlay_enrollment)
     
     # Pre-compute feedback stats (avg_rating, count) for all courses
     # v2
@@ -690,7 +704,7 @@ async def list_courses(
         "items": [
             _course_dict(
                 c, 
-                current_user,
+                None,
                 _enrollment_map=enrollment_map,
                 _feedback_stats=feedback_stats,
                 _topic_counts=topic_counts,
@@ -703,11 +717,11 @@ async def list_courses(
         "pages": (total + per_page - 1) // per_page,
     }
 
-    # ── Store anonymous response in cache ─────────────────────────
-    if cache_key:
+    # ── Store the shared response in cache ────────────────────────
+    if shared:
         cache.set(cache_key, _to_cacheable(response), ttl=300)
 
-    return response
+    return _overlay_enrollment(response, current_user, db)
 
 
 @router.get("/meta/categories")
@@ -749,6 +763,29 @@ async def list_tags(db: Session = Depends(get_db)):
     return result
 
 
+_VIEW_BUFFER: dict = {}
+_VIEW_FLUSH_EVERY = 10       # hits
+_VIEW_FLUSH_SECONDS = 60
+
+
+def _count_view(db: Session, course_id: int) -> None:
+    """Batch view-count writes: one UPDATE per N views instead of a write + commit on every page view."""
+    import time
+    pending, last = _VIEW_BUFFER.get(course_id, (0, time.monotonic()))
+    pending += 1
+    if pending >= _VIEW_FLUSH_EVERY or time.monotonic() - last >= _VIEW_FLUSH_SECONDS:
+        _VIEW_BUFFER.pop(course_id, None)
+        try:
+            db.query(Course).filter(Course.id == course_id).update(
+                {"views": Course.views + pending}, synchronize_session=False)
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            logger.warning("View count flush failed: %s", exc)
+    else:
+        _VIEW_BUFFER[course_id] = (pending, last)
+
+
 @router.get("/{course_id_or_slug}")
 async def get_course(
     course_id_or_slug: str,
@@ -784,13 +821,7 @@ async def get_course(
     if course_struct is not None:
         # ── Cache hit ─────────────────────────────────────────────
         # Increment view count with a lightweight targeted UPDATE.
-        try:
-            db.query(Course).filter(
-                Course.id == course_struct["id"]
-            ).update({"views": Course.views + 1}, synchronize_session=False)
-            db.commit()
-        except Exception as exc:
-            logger.warning("View count increment failed on cache hit: %s", exc)
+        _count_view(db, course_struct["id"])
 
         if current_user is None:
             return course_struct

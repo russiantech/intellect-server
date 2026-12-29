@@ -70,3 +70,35 @@ Migration: `c9e1a3b5d7f8` (platform_settings). Single head: c9e1a3b5d7f8.
   (one shared `categoryKey` used by Home, Explore and Course page; Explore follows the URL when it changes).
 * **Media**: `MEDIA_FALLBACK_URL` (optional). If a /uploads file isn't on this machine the request is redirected to that host (never to itself). Startup now warns when the uploads folder is empty.
 * Community/recommendation endpoints are cached (60s / 5min) to cut round-trips against a remote database.
+
+## Round 4
+Migration: `d0f2a4c6e8a9` (users.signature_b64, idempotent). Single head: d0f2a4c6e8a9. Run `python -m alembic upgrade head`.
+* **Courses list is cached for everyone** (5 min, per filter combination); `is_enrolled`/`progress_pct` are overlaid per signed-in user afterwards.
+  Also fixed a pre-existing leak: a non-published `status` filter is honoured only for admins and for a creator's own courses.
+* **Full media URLs**: a response middleware rewrites `/uploads/...`, localhost URLs and bare image filenames in `/api/*` JSON to absolute URLs on
+  `MEDIA_BASE_URL` (default: the configured API URL). External storage URLs are untouched.
+* **Sessions**: Join no longer lands on `/api/v1/users/profile` (invalid stored links are hidden; staff see a `link_invalid` flag). Sessions show the course
+  title (or path title / "Standalone"). New page `/sessions/:id`: details for attendees, edit form for staff.
+* **Premium plans can be bought**: `/creator/plan` page (Pro / Organisation, monthly / yearly). `POST /creator/plan/checkout` -> Paystack -> `POST /creator/plan/verify`
+  (also activated by the `charge.success` webhook; idempotent; the paid amount must equal the price). Renewing stacks time; switching plans starts from now.
+  Plan payments have `creator_amount = NULL`, so they never enter creator earnings. Prices are admin-editable (Admin > Payouts > Rules; env `PLAN_*`); 0 = not on sale.
+* **Searchable bank picker** on the payout page. **Earnings merged into Payouts** (`/creator/payouts`, "Sales" tab); `/creator/earnings` redirects there.
+* **Certificates**: new light, brand-coloured layout with logo, watermark, verification link and two signature blocks (instructor + platform).
+  Signatures are uploaded from the dashboard (creator: Certificates page; admin: Admin > Certificates), cleaned to a transparent PNG and stored in `users.signature_b64`.
+  The first admin to upload becomes the platform signatory; the title is editable. Previously cached certificate PDFs (`cert_url`) keep the old design.
+
+## Round 5
+No new migration (head stays d0f2a4c6e8a9).
+* **Plan payment 409 fixed**: Paystack can add its fee on top of the price; we now accept any paid amount >= price (never less) and check the currency.
+  A paid-but-unconfirmed plan payment is also reconciled automatically when the plan page loads. Admins always have every feature (tested); only other creators are gated.
+* **Plan prices in NGN and USD** (admin-editable, 0 = not offered); checkout takes `currency`. Courses now expose `currency`; the client formats prices with Intl (`utils/money.ts`).
+* **Error shape**: HTTP errors now also carry `detail` (string or structured) next to `message`, so clients show the real reason instead of a generic toast.
+* **Signature upload fixed** (multipart header was overridden by the JSON default).
+* **Sessions**: editing keeps the end time valid when the start moves; clear error messages. Invitations: open to anyone, enrolled, or a searchable multi-select with
+  Select all / Clear (`GET /attendance/invitable`, staff only; staff also get `invitees` on session detail). Time comparison is timezone-safe.
+* **Team access**: an approved request can be disabled (role and creator flags are removed, nothing created is deleted; staff roles are never touched) and approved again.
+* **Certificates**: file name is `Certificate - <title>.pdf`; PDF metadata carries the title. Learning-path certificates are issued when every course in a path is completed
+  (path progress is updated too) and render as "completed the learning path" with the path owner as curator. Lists show path titles.
+* **Performance**: creator dashboard reads (analytics, earnings, my-courses) cached 30 s per user; course view counts are written in batches instead of one commit per view;
+  the client keeps public reads (courses, paths, instructors, community, recommendations) in memory for 45 s, de-duplicates in-flight requests, and clears on any write.
+* Brand tabs/pills/outline buttons now use the Intellect purple globally.

@@ -1591,6 +1591,14 @@ async def initiate_payment(
 #  Verify payment
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _is_plan_payment(p) -> bool:
+    return isinstance(p.metadata_json, dict) and p.metadata_json.get("type") == "creator_plan"
+
+
+def _is_unactivated_plan(p) -> bool:
+    return _is_plan_payment(p) and not p.metadata_json.get("activated")
+
+
 @router.post("/verify")
 async def verify_payment(
     payload:          PaymentVerify,
@@ -1617,8 +1625,17 @@ async def verify_payment(
     ).first()
     if not payment:
         raise HTTPException(404, "Transaction not found")
-    if payment.tx_status == PaymentStatus.successful:
+    if payment.tx_status == PaymentStatus.successful and not _is_unactivated_plan(payment):
         return api_response(True, "Already verified", {"paid": True, "status": "success"})
+
+    # Creator-plan purchases are activated by their own handler (never enrol anyone).
+    if _is_plan_payment(payment):
+        from app.api.v1.creator_premium import verify_plan_payment
+        from app.services.payouts import get_gateway
+        res = await verify_plan_payment(db, payment, get_gateway())
+        if not res.get("paid"):
+            raise HTTPException(402, "Payment not successful")
+        return api_response(True, "Plan activated", {"paid": True, "status": "success"})
 
     # ── Verify with Paystack ──────────────────────────────────────────────────
     try:
@@ -1709,7 +1726,11 @@ async def paystack_webhook(
         ref = data.get("reference")
         if ref:
             p = db.query(Payment).filter(Payment.tx_ref == ref).first()
-            if p and p.tx_status != PaymentStatus.successful:
+            if p and _is_plan_payment(p):
+                from app.services import plans as plan_svc
+                plan_svc.activate(db, p, paid_amount=float(data.get("amount", 0)) / 100.0)
+                db.commit()
+            elif p and p.tx_status != PaymentStatus.successful:
                 p.tx_id     = str(data.get("id", ""))
                 p.tx_status = PaymentStatus.successful
 

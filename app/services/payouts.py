@@ -48,6 +48,16 @@ SETTING_DEFS = {
     "new_creator_limit":    ("PAYOUT_NEW_CREATOR_LIMIT", 100000, float),
     "auto_payouts_enabled": ("AUTO_PAYOUTS_ENABLED", False, bool),
     "auto_payouts_interval_minutes": ("AUTO_PAYOUTS_INTERVAL_MINUTES", 360, int),
+    # Creator plan prices (NGN). 0 = not on sale.
+    "plan_pro_monthly":          ("PLAN_PRO_MONTHLY", 5000, float),
+    "plan_pro_yearly":           ("PLAN_PRO_YEARLY", 50000, float),
+    "plan_organisation_monthly": ("PLAN_ORGANISATION_MONTHLY", 15000, float),
+    "plan_organisation_yearly":  ("PLAN_ORGANISATION_YEARLY", 150000, float),
+    # Same plans priced in US dollars for international creators. 0 = not offered in USD.
+    "plan_pro_monthly_usd":          ("PLAN_PRO_MONTHLY_USD", 5, float),
+    "plan_pro_yearly_usd":           ("PLAN_PRO_YEARLY_USD", 50, float),
+    "plan_organisation_monthly_usd": ("PLAN_ORGANISATION_MONTHLY_USD", 15, float),
+    "plan_organisation_yearly_usd":  ("PLAN_ORGANISATION_YEARLY_USD", 150, float),
 }
 
 
@@ -127,6 +137,16 @@ class PaystackGateway:
             "source": "balance", "amount": int(round(amount * 100)), "recipient": recipient_code,
             "reference": reference, "reason": reason})
 
+
+    async def initialize(self, email: str, amount: float, reference: str, callback_url: str, metadata: dict,
+                         currency: str = "NGN") -> dict:
+        return await self._call("POST", "/transaction/initialize", json={
+            "email": email, "amount": int(round(amount * 100)), "reference": reference,
+            "callback_url": callback_url, "metadata": metadata, "currency": currency,
+        })
+
+    async def verify(self, reference: str) -> dict:
+        return await self._call("GET", f"/transaction/verify/{reference}")
 
     async def refund(self, transaction_ref: str, amount: Optional[float] = None) -> dict:
         body = {"transaction": transaction_ref}

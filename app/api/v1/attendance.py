@@ -24,7 +24,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, field_validator
-from app.schemas.courses import normalize_web_url
+from app.schemas.courses import normalize_web_url, safe_web_url
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func, or_
 
@@ -118,15 +118,19 @@ def _serialize_schedule(s: Schedule) -> dict:
         "title":          s.title,
         "description":    s.description,
         "course_id":      s.course_id,
+        "course_title":   s.course.title if s.course else None,
+        "course_slug":    s.course.slug if s.course else None,
         "path_id":        s.path_id,
+        "path_title":     s.path.title if s.path else None,
         "tutor_id":       s.tutor_id,
         "created_by_id":  s.created_by_id,
         "audience":       s.audience or "enrolled",
         "recording_visible": bool(s.recording_visible),
         "start_time":     s.start_time,
         "end_time":       s.end_time,
-        "meeting_link":   s.meeting_link,
-        "recording_url":  s.recording_url,
+        "meeting_link":   safe_web_url(s.meeting_link),
+        "recording_url":  safe_web_url(s.recording_url),
+        "link_invalid":   bool(s.meeting_link and not safe_web_url(s.meeting_link)),
         "in_app":         bool(s.room_name),   # room name itself is never listed
         "is_recurring":   s.is_recurring,
         "recurrence_rule": s.recurrence_rule,
@@ -193,6 +197,7 @@ def _can_access(s: Schedule, user: User, db: Session) -> bool:
 
 def _present(s: Schedule, staff: bool, accessible: bool) -> dict:
     d = _serialize_schedule(s)
+    d["can_manage"] = staff
     if not accessible:
         d["meeting_link"] = None
         d["recording_url"] = None
@@ -273,7 +278,57 @@ async def get_schedule(
     accessible = staff or _can_access(s, user, db)
     if s.audience == "selected" and not accessible:
         raise HTTPException(404, "Schedule not found")   # invite-only sessions don't reveal themselves
-    return _present(s, staff, accessible)
+    d = _present(s, staff, accessible)
+    if staff:
+        rows = db.query(User.id, User.name, User.username).join(
+            schedule_invitees, schedule_invitees.c.user_id == User.id
+        ).filter(schedule_invitees.c.schedule_id == s.id).order_by(User.name).limit(1000).all()
+        d["invitees"] = [{"id": r.id, "name": r.name, "username": r.username} for r in rows]
+    return d
+
+
+def _utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+@router.get("/invitable", summary="People a session can be opened to (staff only)")
+async def invitable_people(
+    course_id: Optional[int] = None,
+    path_id: Optional[int] = None,
+    q: str = "",
+    limit: int = 50,
+    user: User  = Depends(require_creator_or_admin),
+    db: Session = Depends(get_db),
+):
+    """Course/path scope: learners enrolled there. Standalone: search any active user by name/username/email."""
+    limit = max(1, min(limit, 200))
+    query = db.query(User.id, User.name, User.username)
+    if course_id:
+        c = db.query(Course).filter(Course.id == course_id).first()
+        if not c:
+            raise HTTPException(404, "Course not found")
+        if not user.is_admin() and c.creator_id != user.id:
+            raise HTTPException(403, "Access denied")
+        query = query.filter(User.id.in_(db.query(Enrollment.user_id).filter(Enrollment.course_id == course_id)))
+    elif path_id:
+        p = db.query(LearningPath).filter(LearningPath.id == path_id).first()
+        if not p:
+            raise HTTPException(404, "Path not found")
+        if not user.is_admin() and p.owner_id != user.id:
+            raise HTTPException(403, "Access denied")
+        query = query.filter(User.id.in_(db.query(PathEnrollment.user_id).filter(PathEnrollment.path_id == path_id)))
+    else:
+        if len((q or "").strip()) < 2:
+            return {"items": [], "total": 0, "scope": "search"}
+        query = query.filter(User.is_active == True, User.is_deleted == False)  # noqa: E712
+    term = (q or "").strip()
+    if term:
+        like = f"%{term}%"
+        query = query.filter(or_(User.name.ilike(like), User.username.ilike(like), User.email.ilike(like)))
+    total = query.count()
+    rows = query.order_by(User.name).limit(limit).all()
+    return {"items": [{"id": r.id, "name": r.name, "username": r.username} for r in rows],
+            "total": total, "scope": "enrolled" if (course_id or path_id) else "search"}
 
 
 @router.get("/schedules/{schedule_id}/room", summary="Join info for an in-app live session")
@@ -687,7 +742,7 @@ async def create_schedule(
             raise HTTPException(404, "Learning path not found")
         if not user.is_admin() and path.owner_id != user.id:
             raise HTTPException(403, "Access denied")
-    if payload.end_time <= payload.start_time:
+    if _utc(payload.end_time) <= _utc(payload.start_time):
         raise HTTPException(400, "End time must be after the start time")
     audience = payload.audience or ("enrolled" if (payload.course_id or payload.path_id) else "all")
     if audience == "enrolled" and not (payload.course_id or payload.path_id):
@@ -754,7 +809,7 @@ async def update_schedule(
     invitees = _resolve_invitees(db, ids_in, names_in) if (ids_in is not None or names_in is not None) else None
     for k, v in data.items():
         setattr(s, k, v)
-    if s.end_time <= s.start_time:
+    if _utc(s.end_time) <= _utc(s.start_time):
         db.rollback()
         raise HTTPException(400, "End time must be after the start time")
     if s.audience == "enrolled" and not (s.course_id or s.path_id):
