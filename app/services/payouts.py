@@ -28,7 +28,15 @@ from app.models.payments import PaymentStatus, Payout, PayoutAccount, PlatformSe
 
 logger = logging.getLogger(__name__)
 
-COMMITTED = ("held", "processing", "paid")
+COMMITTED = ("held", "processing", "paid", "awaiting_manual", "manual_processing")
+MANUAL_CHANNELS = {
+    "bank_transfer": "Bank transfer", "ussd": "USSD", "mobile_money": "Mobile money", "cash": "Cash",
+    "cheque": "Cheque", "paystack_dashboard": "Paystack dashboard", "other": "Other",
+}
+# Gateway refusals that mean "this account cannot send transfers by API (yet)", not "this payout is bad":
+# the payout is routed to the manual disbursement queue instead of failing.
+GATEWAY_UNAVAILABLE = ("starter business", "third party payout", "third-party payout", "transfers are disabled",
+                       "transfer is not enabled", "not enabled for transfers")
 
 
 def _f(name: str, default: float) -> float:
@@ -48,6 +56,10 @@ SETTING_DEFS = {
     "new_creator_limit":    ("PAYOUT_NEW_CREATOR_LIMIT", 100000, float),
     "auto_payouts_enabled": ("AUTO_PAYOUTS_ENABLED", False, bool),
     "auto_payouts_interval_minutes": ("AUTO_PAYOUTS_INTERVAL_MINUTES", 360, int),
+    # auto = send through the gateway; manual = every payout waits for an admin to pay it out-of-band
+    "payout_mode":          ("PAYOUT_MODE", "auto", str),
+    # Course review: when on, a submitted course is published automatically if the review agent finds no blocking issue
+    "course_auto_approve":  ("COURSE_AUTO_APPROVE", False, bool),
     # Creator plan prices (NGN). 0 = not on sale.
     "plan_pro_monthly":          ("PLAN_PRO_MONTHLY", 5000, float),
     "plan_pro_yearly":           ("PLAN_PRO_YEARLY", 50000, float),
@@ -251,8 +263,27 @@ def _snapshot(a: PayoutAccount) -> str:
     return f"{a.bank_name} ····{a.account_number[-4:]} ({a.account_name})"[:300]
 
 
+def log_event(db: Session, payout: Payout, action: str, *, actor: Optional[User] = None, from_status: Optional[str] = None,
+              channel: Optional[str] = None, reference: Optional[str] = None, comment: Optional[str] = None) -> None:
+    from app.models.payments import PayoutEvent
+    db.add(PayoutEvent(payout_id=payout.id, actor_id=actor.id if actor else None, action=action, from_status=from_status,
+                       to_status=payout.status, channel=channel, reference=reference, comment=(comment or None) and comment[:500]))
+
+
+def to_manual_queue(db: Session, payout: Payout, why: str, actor: Optional[User] = None) -> Payout:
+    prev = payout.status
+    payout.status, payout.disbursement_mode, payout.hold_reason = "awaiting_manual", "manual", why[:300]
+    log_event(db, payout, "gateway_unavailable" if "gateway" in why.lower() else "manual_queue", actor=actor, from_status=prev, comment=why)
+    db.commit()
+    return payout
+
+
 async def _send(db: Session, payout: Payout, acct: PayoutAccount, gateway: PayoutGateway) -> Payout:
-    """Hand a payout to the gateway. A failure releases the funds (status=failed)."""
+    """Hand a payout to the gateway. A failure releases the funds (status=failed); a gateway that simply cannot send
+    transfers for this account (e.g. Paystack 'starter business') moves the payout to the manual disbursement queue."""
+    if settings(db)["payout_mode"] == "manual":
+        return to_manual_queue(db, payout, "Manual disbursement is enabled: an administrator will pay this out")
+    prev = payout.status
     try:
         res = await gateway.transfer(payout.amount, acct.recipient_code, payout.reference, "Intellect creator payout")
         payout.transfer_code = (res or {}).get("transfer_code")
@@ -260,9 +291,15 @@ async def _send(db: Session, payout: Payout, acct: PayoutAccount, gateway: Payou
             payout.status, payout.paid_at = "paid", datetime.now(timezone.utc)
         else:
             payout.status = "processing"
+        log_event(db, payout, "gateway_sent", from_status=prev, reference=payout.transfer_code)
         db.commit()
     except HTTPException as e:
-        payout.status, payout.failure_reason = "failed", str(e.detail)[:300]
+        detail = str(e.detail)
+        if e.status_code < 500 and any(m in detail.lower() for m in GATEWAY_UNAVAILABLE):
+            logger.warning("Gateway cannot send payout %s (%s): routing to manual disbursement", payout.id, detail)
+            return to_manual_queue(db, payout, f"Gateway transfers unavailable ({detail[:150]}); awaiting manual disbursement")
+        payout.status, payout.failure_reason = "failed", detail[:300]
+        log_event(db, payout, "failed", from_status=prev, comment=detail)
         db.commit()
         raise
     return payout
@@ -289,6 +326,13 @@ async def request_payout(db: Session, user: User, gateway: PayoutGateway, amount
     payout = Payout(user_id=user.id, amount=amount, status="held" if reason else "processing", source=source,
                     reference=f"po-{uuid.uuid4().hex}", hold_reason=reason, bank_snapshot=_snapshot(acct))
     db.add(payout)
+    db.flush()
+    log_event(db, payout, "held" if reason else "requested", actor=user, comment=reason)
+    from app.services.notify import admin_ids, notify
+    notify(db, admin_ids(db), event="payout.requested", title="Payout request needs attention" if reason else "New payout request",
+           body=f"{user.name or user.username} requested a payout of NGN {amount:,.2f}." + (f" Held for review: {reason}." if reason else ""),
+           link="/admin/payouts", kind="warning" if reason else "info", cta="Review payouts", email=bool(reason),
+           details=[("Creator", user.name or user.username), ("Amount", f"NGN {amount:,.2f}"), ("Reference", payout.reference)])
     db.commit()
     db.refresh(payout)
     if reason:

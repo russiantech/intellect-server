@@ -346,6 +346,8 @@ class ConfigLoader:
             ai_config=AIConfig(
                 anthropic_api_key=self._get("APP_ANTHROPIC_API_KEY"),
                 openai_api_key=self._get("APP_OPENAI_API_KEY"),
+                google_api_key=self._get("APP_GOOGLE_API_KEY"),
+                model_chain=self._get("APP_AI_MODEL_CHAIN"),
                 is_ai_enabled=self._get("APP_IS_AI_ENABLED", False, self._bool),
                 default_model=self._get("APP_DEFAULT_AI_MODEL", "claude-sonnet-4-20250514"),
             ),

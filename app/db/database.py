@@ -85,7 +85,12 @@ def get_db():
         db.commit()
     except Exception as e:
         db.rollback()
-        logger.error("Database error: %s", e)
+        # HTTPException is an expected control-flow response (4xx), not a database fault: no ERROR noise.
+        from fastapi import HTTPException
+        if isinstance(e, HTTPException):
+            logger.debug("Request ended with HTTP %s: %s", e.status_code, e.detail)
+        else:
+            logger.error("Database error: %s", e)
         raise
     finally:
         db.close()

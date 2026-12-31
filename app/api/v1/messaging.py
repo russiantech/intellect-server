@@ -8,6 +8,63 @@ from app.schemas import MessageCreate, SuccessResponse
 from app.api.deps.auth import get_current_user
 
 router = APIRouter(prefix="/messages", tags=["Messaging"])
+
+INSTRUCTOR_ROLES = ("creator", "tutor", "instructor")
+
+
+def _contactable_filter(user: User, db: Session):
+    """SQL condition on User.id: who `user` may start a conversation with.
+
+    admins: everyone. Everyone else: platform admins (support), public instructors, people they
+    already talk to, plus the learners of their own courses/paths (creators) or the instructors
+    of what they are enrolled in (learners)."""
+    from sqlalchemy import or_
+    from app.models import Role, Course, Enrollment
+    from app.models.payments import PathEnrollment
+    from app.models import LearningPath
+    if user.is_admin():
+        return User.id.isnot(None)
+    role_ids = db.query(User.id).join(User.roles).filter(Role.name.in_(("admin", "super_admin") + INSTRUCTOR_ROLES))
+    talked = db.query(Message.recipient_id).filter(Message.sender_id == user.id).union(
+        db.query(Message.sender_id).filter(Message.recipient_id == user.id))
+    my_courses = db.query(Course.id).filter(Course.creator_id == user.id)
+    my_students = db.query(Enrollment.user_id).filter(Enrollment.course_id.in_(my_courses))
+    my_paths = db.query(LearningPath.id).filter(LearningPath.owner_id == user.id)
+    my_path_students = db.query(PathEnrollment.user_id).filter(PathEnrollment.path_id.in_(my_paths))
+    my_teachers = db.query(Course.creator_id).join(Enrollment, Enrollment.course_id == Course.id).filter(Enrollment.user_id == user.id)
+    return or_(User.id.in_(role_ids), User.id.in_(talked), User.id.in_(my_students),
+               User.id.in_(my_path_students), User.id.in_(my_teachers))
+
+
+def _contact_dict(u: User) -> dict:
+    return {"id": u.id, "name": u.name, "username": u.username, "image": u.image, "primary_role": u.primary_role()}
+
+
+@router.get("/contacts", summary="People you can start a conversation with")
+async def contacts(
+    q: str = "",
+    user_id: Optional[int] = None,
+    limit: int = Query(20, ge=1, le=50),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Search by name/username (min 2 letters). With no query: suggestions (your learners / your instructors /
+    support). `user_id` resolves one specific person if you are allowed to message them (for deep links)."""
+    from sqlalchemy import or_
+    query = db.query(User).filter(User.is_active == True, User.is_deleted == False, User.id != user.id,
+                                  _contactable_filter(user, db))
+    if user_id:
+        u = query.filter(User.id == user_id).first()
+        return [_contact_dict(u)] if u else []
+    term = (q or "").strip()
+    if term:
+        if len(term) < 2:
+            return []
+        like = f"%{term}%"
+        query = query.filter(or_(User.name.ilike(like), User.username.ilike(like)))
+    elif user.is_admin():
+        return []   # admins must search: the full user base is not a "suggestion"
+    return [_contact_dict(u) for u in query.order_by(User.name).limit(limit).all()]
 notif_router = APIRouter(prefix="/notifications", tags=["Notifications"])
 
 
@@ -22,6 +79,9 @@ async def send_message(
     recipient = db.query(User).filter(User.id == payload.recipient_id, User.is_active == True).first()
     if not recipient:
         raise HTTPException(status_code=404, detail="Recipient not found")
+    allowed = db.query(User.id).filter(User.id == recipient.id, _contactable_filter(user, db)).first()
+    if not allowed:
+        raise HTTPException(status_code=403, detail="You can't message this person. Message an instructor of a course you're in, or support.")
     msg = Message(body=payload.body, sender_id=user.id, recipient_id=payload.recipient_id)
     db.add(msg)
     db.commit()
@@ -65,7 +125,7 @@ async def get_conversations(user: User = Depends(get_current_user), db: Session 
         conversations.append({
             "partner": {
                 "id": partner.id, "name": partner.name,
-                "username": partner.username, "image": partner.image,
+                "username": partner.username, "image": partner.image, "primary_role": partner.primary_role(),
             },
             "last_message": {"body": last_msg.body, "created_at": last_msg.created_at} if last_msg else None,
             "unread_count": unread,

@@ -54,7 +54,7 @@ def _get_revenue_split(item, db):
 # from app.db.database import get_db
 # from app.models import (
 #     Payment, Course, LearningPath, Enrollment, PathEnrollment,
-#     Discount, User, BrandConfig, Partnership, SubscriptionPlan,
+#     Discount, DiscountTarget, User, BrandConfig, Partnership, SubscriptionPlan,
 # )
 # from app.models.payments import PaymentStatus, EnrollmentStatus
 # from app.models.courses import PaymentType, CourseStatus
@@ -62,7 +62,7 @@ def _get_revenue_split(item, db):
 #     InitiatePayment, PaymentVerify, DiscountCreate, DiscountValidate,
 #     SubscriptionPlanCreate, SuccessResponse,
 # )
-# from app.api.deps.auth import get_current_user, get_current_verified_user, require_admin
+# from app.api.deps.auth import get_current_user, get_current_verified_user, require_admin, require_creator_or_admin
 # from app.core.config import get_app_config
 # from app.services.email_service import send_enrollment_confirmation
 # from app.utils.responses import api_response
@@ -999,7 +999,7 @@ from sqlalchemy.orm import Session
 from app.db.database import get_db
 from app.models import (
     Payment, Course, LearningPath, Enrollment, PathEnrollment,
-    Discount, User, BrandConfig, Partnership, SubscriptionPlan,
+    Discount, DiscountTarget, User, BrandConfig, Partnership, SubscriptionPlan,
 )
 from app.models.payments import PaymentStatus, EnrollmentStatus
 from app.models.courses import PaymentType, CourseStatus
@@ -1007,7 +1007,7 @@ from app.schemas import (
     InitiatePayment, PaymentVerify, DiscountCreate, DiscountValidate,
     SubscriptionPlanCreate, SuccessResponse,
 )
-from app.api.deps.auth import get_current_user, get_current_verified_user, require_admin
+from app.api.deps.auth import get_current_user, get_current_verified_user, require_admin, require_creator_or_admin
 from app.core.config import get_app_config
 from app.services.email_service import send_enrollment_confirmation
 from app.utils.responses import api_response
@@ -1037,9 +1037,18 @@ def _get_revenue_split(course, db):
     return dc, dp
 
 
+def _discount_scope(d):
+    """(course ids, path ids) a non-global discount applies to: legacy single columns + selected targets."""
+    cids = {t.course_id for t in (d.targets or []) if t.course_id}
+    pids = {t.path_id for t in (d.targets or []) if t.path_id}
+    if d.course_id: cids.add(d.course_id)
+    if d.path_id: pids.add(d.path_id)
+    return cids, pids
+
+
 def _apply_discount(code, course_id, path_id, price, db):
     d = db.query(Discount).filter(
-        Discount.code == code.upper(),
+        Discount.code == (code or "").strip().upper(),
         Discount.is_active == True,
     ).first()
     if not d:
@@ -1048,8 +1057,10 @@ def _apply_discount(code, course_id, path_id, price, db):
     if d.valid_from  and d.valid_from  > now: return price, None
     if d.valid_until and d.valid_until < now: return price, None
     if d.max_uses    and d.used_count >= d.max_uses: return price, None
-    if d.applies_to == "course" and d.course_id != course_id: return price, None
-    if d.applies_to == "path"   and d.path_id   != path_id:   return price, None
+    if d.applies_to != "all":
+        cids, pids = _discount_scope(d)
+        if not ((course_id and course_id in cids) or (path_id and path_id in pids)):
+            return price, None
     final = (
         price * (1 - d.value / 100)
         if d.discount_type == "percentage"
@@ -1126,6 +1137,25 @@ async def _paystack_init(
     return None
 
 
+def _notify_new_enrollment(db: Session, user_id: int, course_id: int) -> None:
+    """In-app notice to the learner (their confirmation email is sent separately) and a sale notice to the creator."""
+    try:
+        from app.services.notify import notify
+        course = db.query(Course).filter(Course.id == course_id).first()
+        buyer = db.query(User).filter(User.id == user_id).first()
+        if not course or not buyer:
+            return
+        notify(db, buyer.id, event="enrollment.created", kind="success", title="You are enrolled",
+               body=f'You now have access to "{course.title}".', link=f"/courses/{course.slug}", email=False)
+        if course.creator_id and course.creator_id != buyer.id:
+            notify(db, course.creator_id, event="course.purchased", kind="success", title="New student enrolled",
+                   body=f'{buyer.name or buyer.username} enrolled in "{course.title}".',
+                   details=[("Course", course.title), ("Student", buyer.name or buyer.username)],
+                   link="/creator/students", cta="View students")
+    except Exception as e:  # a notification problem must never break a payment
+        logger.warning("enrollment notification skipped: %s", e)
+
+
 def _enroll_after_payment(
     user_id:           int,
     course_id:         int | None,
@@ -1151,6 +1181,7 @@ def _enroll_after_payment(
             enrollment = Enrollment(user_id=user_id, course_id=course_id)
             db.add(enrollment)
             db.flush()
+            _notify_new_enrollment(db, user_id, course_id)
 
         if payment_type in (PaymentType.pay_as_you_go.value, "pay_as_you_go"):
             now            = datetime.now(timezone.utc)
@@ -1749,12 +1780,18 @@ async def paystack_webhook(
         from app.models.payments import Payout
         po = db.query(Payout).filter(Payout.reference == data.get("reference")).first()
         if po and po.status in ("processing", "held"):
+            from app.services import payouts as _psvc
+            prev = po.status
             if ev == "transfer.success":
                 po.status, po.paid_at = "paid", datetime.now(timezone.utc)
+                _psvc.log_event(db, po, "paid", from_status=prev, reference=po.transfer_code)
             else:
                 po.status = "failed"
                 po.failure_reason = (data.get("reason") or ev)[:300]
+                _psvc.log_event(db, po, "failed", from_status=prev, comment=po.failure_reason)
             db.commit()
+            from app.api.v1.payouts import _tell_creator
+            _tell_creator(db, po)
 
     elif ev == "invoice.payment_succeeded":
         sub_code = (
@@ -1836,21 +1873,58 @@ async def paystack_webhook(
 #  Discounts
 # ─────────────────────────────────────────────────────────────────────────────
 
-@router.post("/discounts", dependencies=[Depends(require_admin)], status_code=201)
-async def create_discount(payload: DiscountCreate, db: Session = Depends(get_db)):
-    if db.query(Discount).filter(Discount.code == payload.code.upper()).first():
+def _discount_out(d, titles_c=None, titles_p=None):
+    cids, pids = _discount_scope(d)
+    return {
+        "id": d.id, "code": d.code, "description": d.description,
+        "discount_type": d.discount_type, "value": d.value,
+        "max_uses": d.max_uses, "used_count": d.used_count,
+        "valid_from": d.valid_from, "valid_until": d.valid_until, "applies_to": d.applies_to,
+        "course_ids": sorted(cids), "path_ids": sorted(pids),
+        "courses": [{"id": i, "title": (titles_c or {}).get(i)} for i in sorted(cids)],
+        "paths": [{"id": i, "title": (titles_p or {}).get(i)} for i in sorted(pids)],
+    }
+
+
+@router.post("/discounts", status_code=201)
+async def create_discount(payload: DiscountCreate, user: User = Depends(require_creator_or_admin), db: Session = Depends(get_db)):
+    """Admins: any code (global or targeted). Creators/instructors: only for their own courses and paths."""
+    if db.query(Discount).filter(Discount.code == payload.code).first():
         raise HTTPException(400, "Code already exists")
+    cids = set(payload.course_ids or []) | ({payload.course_id} if payload.course_id else set())
+    pids = set(payload.path_ids or []) | ({payload.path_id} if payload.path_id else set())
+    is_admin = user.is_admin()
+    if payload.applies_to == "all" and not (cids or pids):
+        if not is_admin:
+            raise HTTPException(403, "Choose at least one of your courses or paths for this discount")
+        applies_to = "all"
+    else:
+        if not (cids or pids):
+            raise HTTPException(400, "Choose at least one course or path")
+        courses = db.query(Course).filter(Course.id.in_(cids)).all() if cids else []
+        paths = db.query(LearningPath).filter(LearningPath.id.in_(pids)).all() if pids else []
+        if len(courses) != len(cids):
+            raise HTTPException(404, "One or more courses were not found")
+        if len(paths) != len(pids):
+            raise HTTPException(404, "One or more learning paths were not found")
+        if not is_admin and (any(c.creator_id != user.id for c in courses) or any(p.owner_id != user.id for p in paths)):
+            raise HTTPException(403, "You can only create discounts for your own courses and paths")
+        applies_to = "course" if (len(cids) == 1 and not pids) else "path" if (len(pids) == 1 and not cids) else "selected"
     d = Discount(
-        code=payload.code.upper(), description=payload.description,
+        code=payload.code, description=payload.description,
         discount_type=payload.discount_type, value=payload.value,
         max_uses=payload.max_uses, valid_from=payload.valid_from,
-        valid_until=payload.valid_until, applies_to=payload.applies_to,
-        course_id=payload.course_id, path_id=payload.path_id,
+        valid_until=payload.valid_until, applies_to=applies_to,
+        course_id=next(iter(cids)) if applies_to == "course" else None,
+        path_id=next(iter(pids)) if applies_to == "path" else None,
+        created_by_id=user.id,
     )
+    if applies_to != "all":
+        d.targets = [DiscountTarget(course_id=i) for i in sorted(cids)] + [DiscountTarget(path_id=i) for i in sorted(pids)]
     db.add(d)
     db.commit()
     db.refresh(d)
-    return api_response(True, "Discount created", {"id": d.id, "code": d.code}, status_code=201)
+    return api_response(True, "Discount created", {"id": d.id, "code": d.code, "applies_to": d.applies_to}, status_code=201)
 
 
 @router.post("/discounts/validate")
@@ -1879,45 +1953,33 @@ async def validate_discount(payload: DiscountValidate, db: Session = Depends(get
     })
 
 
-@router.get("/discounts", dependencies=[Depends(require_admin)])
+@router.get("/discounts")
 async def list_discounts(
     page:     int = Query(1, ge=1),
-    per_page: int = Query(20),
+    per_page: int = Query(20, ge=1, le=100),
+    user:     User = Depends(require_creator_or_admin),
     db:       Session = Depends(get_db),
 ):
-    q     = db.query(Discount).filter(Discount.is_active == True)
+    q = db.query(Discount).filter(Discount.is_active == True, Discount.is_deleted == False)  # noqa: E712
+    if not user.is_admin():
+        q = q.filter(Discount.created_by_id == user.id)
     total = q.count()
-    items = (
-        q.order_by(Discount.created_at.desc())
-        .offset((page - 1) * per_page)
-        .limit(per_page)
-        .all()
-    )
+    items = q.order_by(Discount.created_at.desc()).offset((page - 1) * per_page).limit(per_page).all()
+    cids, pids = set(), set()
+    for d in items:
+        c, p = _discount_scope(d); cids |= c; pids |= p
+    tc = {r.id: r.title for r in db.query(Course.id, Course.title).filter(Course.id.in_(cids))} if cids else {}
+    tp = {r.id: r.title for r in db.query(LearningPath.id, LearningPath.title).filter(LearningPath.id.in_(pids))} if pids else {}
     return api_response(True, "Discounts fetched", {
-        "items": [
-            {
-                "id":            d.id,
-                "code":          d.code,
-                "discount_type": d.discount_type,
-                "value":         d.value,
-                "max_uses":      d.max_uses,
-                "used_count":    d.used_count,
-                "valid_from":    d.valid_from,
-                "valid_until":   d.valid_until,
-                "applies_to":    d.applies_to,
-            }
-            for d in items
-        ],
-        "total": total,
-        "page":  page,
-        "pages": (total + per_page - 1) // per_page,
+        "items": [_discount_out(d, tc, tp) for d in items],
+        "total": total, "page": page, "pages": (total + per_page - 1) // per_page,
     })
 
 
-@router.delete("/discounts/{discount_id}", dependencies=[Depends(require_admin)])
-async def delete_discount(discount_id: int, db: Session = Depends(get_db)):
-    d = db.query(Discount).filter(Discount.id == discount_id).first()
-    if not d:
+@router.delete("/discounts/{discount_id}")
+async def delete_discount(discount_id: int, user: User = Depends(require_creator_or_admin), db: Session = Depends(get_db)):
+    d = db.query(Discount).filter(Discount.id == discount_id, Discount.is_deleted == False).first()  # noqa: E712
+    if not d or (not user.is_admin() and d.created_by_id != user.id):
         raise HTTPException(404, "Not found")
     d.is_active  = False
     d.is_deleted = True

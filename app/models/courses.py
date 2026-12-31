@@ -194,6 +194,9 @@ class Course(Base, TimestampMixin):
     approved_by_id:   Mapped[Optional[int]]      = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
     approved_at:      Mapped[Optional[datetime]]  = mapped_column(DateTime(timezone=True), nullable=True)
     rejection_reason: Mapped[Optional[str]]       = mapped_column(Text, nullable=True)
+    # Latest automated review (JSON) and when the course was last (re)submitted for review
+    review_report:       Mapped[Optional[str]]      = mapped_column(Text, nullable=True)
+    review_submitted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # ── Owner ────────────────────────────────────────────────────────────────
     creator_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
@@ -346,6 +349,9 @@ class TopicContent(Base, TimestampMixin):
 
     # ── Ordering ─────────────────────────────────────────────────────────────
     order_index:      Mapped[int]           = mapped_column(Integer, default=0)
+
+    # Content stays inside the platform unless the instructor explicitly allows downloads.
+    allow_download:   Mapped[bool]          = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
 
     # ── Foreign key ──────────────────────────────────────────────────────────
     topic_id: Mapped[int]    = mapped_column(Integer, ForeignKey("topics.id"), nullable=False)

@@ -16,6 +16,7 @@ Route groups
 /assessments       – legacy assessment endpoint (backwards compat)
 /projects          – course-level project briefs + submissions
 /attendance        – schedule management + attendance tracking
+/calendar          – instructor calendar events + merged feed + .ics export
 /payments          – payment processing + Paystack integration
 /admin             – admin-only operations
 /creator           – creator dashboard
@@ -40,6 +41,7 @@ from app.api.v1.lesson_assessments import router as lesson_assessments_router
 # from app.api.v1.assessments import router as assessments_router
 from app.api.v1.projects import router as projects_router
 from app.api.v1.attendance import router as attendance_router
+from app.api.v1.calendar import router as calendar_router
 from app.api.v1.payments import router as payments_router
 from app.api.v1.admin import router as admin_router
 from app.api.v1.creator import router as creator_router
@@ -71,6 +73,7 @@ v1_router.include_router(lesson_assessments_router) # /lesson-assessments
 # v1_router.include_router(assessments_router)        # /assessments (legacy)
 v1_router.include_router(projects_router)           # /projects
 v1_router.include_router(attendance_router)         # /attendance
+v1_router.include_router(calendar_router)           # /calendar
 
 # ── Commerce & admin ──────────────────────────────────────────────
 v1_router.include_router(payments_router)

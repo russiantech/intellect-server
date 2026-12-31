@@ -24,6 +24,8 @@ import logging
 import os
 from typing import Optional
 
+from app.services.ai_providers import build_chain, complete_json, AIUnavailable
+
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MODEL = "claude-haiku-4-5-20251001"
@@ -55,9 +57,8 @@ def grade_single_answer(
     }
     On any error a safe zero-score fallback is returned — never raises.
     """
-    _api_key = api_key or os.environ.get("ANTHROPIC_API_KEY", "")
-    if not _api_key:
-        return _fallback("AI grading not configured (missing ANTHROPIC_API_KEY).")
+    if not build_chain(api_key=api_key):
+        return _fallback("AI grading not configured (no AI provider key).")
 
     if not student_answer or not student_answer.strip():
         return _fallback("No answer provided.", is_correct=False)
@@ -87,16 +88,9 @@ Respond ONLY with valid JSON — no markdown, no prose outside the JSON:
 Award partial credit where deserved. Be fair and educational."""
 
     try:
-        import anthropic
-        client = anthropic.Anthropic(api_key=_api_key)
-        response = client.messages.create(
-            model=model,
-            max_tokens=512,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        raw = response.content[0].text.strip()
-        raw = _strip_fences(raw)
-        result = json.loads(raw)
+        data, used = complete_json(prompt, max_tokens=512, expect=dict, validate=_valid_single, api_key=api_key, prefer_model=model)
+        logger.info("%s answered by %s", __name__, used)
+        result = data
         score = float(result.get("score", 0))
         score = max(0.0, min(float(max_marks), score))
         return {
@@ -144,8 +138,7 @@ def grade_question_batch(
         }
     On failure returns zero-score fallbacks for each item.
     """
-    _api_key = api_key or os.environ.get("ANTHROPIC_API_KEY", "")
-    if not _api_key or not items:
+    if not items or not build_chain(api_key=api_key):
         return [_batch_fallback(i) for i in items]
 
     items_text = "\n".join(
@@ -176,15 +169,9 @@ Return ONLY a valid JSON array (same order as above, no markdown):
 ]"""
 
     try:
-        import anthropic
-        client = anthropic.Anthropic(api_key=_api_key)
-        response = client.messages.create(
-            model=model,
-            max_tokens=1200,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        raw = _strip_fences(response.content[0].text.strip())
-        return json.loads(raw)
+        data, used = complete_json(prompt, max_tokens=1200, expect=list, validate=_valid_batch, api_key=api_key, prefer_model=model)
+        logger.info("%s answered by %s", __name__, used)
+        return data
     except Exception as exc:
         logger.error("grade_question_batch failed: %s", exc)
         return [_batch_fallback(i) for i in items]
@@ -218,8 +205,7 @@ def grade_project_submission(
         "improvements": list[str],
     }
     """
-    _api_key = api_key or os.environ.get("ANTHROPIC_API_KEY", "")
-    if not _api_key:
+    if not build_chain(api_key=api_key):
         return _project_fallback("AI grading not configured.", max_score)
 
     submission_parts: list[str] = []
@@ -255,15 +241,9 @@ Respond ONLY with valid JSON — no markdown:
 Be detailed, fair, and constructive. Award partial credit appropriately."""
 
     try:
-        import anthropic
-        client = anthropic.Anthropic(api_key=_api_key)
-        response = client.messages.create(
-            model=model,
-            max_tokens=1024,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        raw = _strip_fences(response.content[0].text.strip())
-        result = json.loads(raw)
+        data, used = complete_json(prompt, max_tokens=1024, expect=dict, validate=_valid_project, api_key=api_key, prefer_model=model)
+        logger.info("%s answered by %s", __name__, used)
+        result = data
         score = max(0.0, min(float(max_score), float(result.get("score", 0))))
         return {
             "score":        score,
@@ -292,8 +272,7 @@ def generate_quiz_questions(
     Generate draft quiz questions for a topic using Claude.
     Returns a list of question dicts (not persisted).
     """
-    _api_key = api_key or os.environ.get("ANTHROPIC_API_KEY", "")
-    if not _api_key:
+    if not build_chain(api_key=api_key):
         return []
 
     types_label = question_types.replace(",", ", ")
@@ -318,15 +297,9 @@ For true_false and non-MCQ types, omit or set options to [].
 For mcq, include 4 options with exactly one is_correct=true."""
 
     try:
-        import anthropic
-        client = anthropic.Anthropic(api_key=_api_key)
-        response = client.messages.create(
-            model=model,
-            max_tokens=2500,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        raw = _strip_fences(response.content[0].text.strip())
-        return json.loads(raw)
+        data, used = complete_json(prompt, max_tokens=2500, expect=list, validate=_valid_questions, api_key=api_key, prefer_model=model)
+        logger.info("%s answered by %s", __name__, used)
+        return data
     except Exception as exc:
         logger.error("generate_quiz_questions failed (topic=%s): %s", topic_title, exc)
         return []
@@ -344,8 +317,7 @@ def generate_assessment_questions(
     Generate draft questions for a LessonAssessment using Claude.
     Returns a list of question dicts (not persisted).
     """
-    _api_key = api_key or os.environ.get("ANTHROPIC_API_KEY", "")
-    if not _api_key:
+    if not build_chain(api_key=api_key):
         return []
 
     types_label = question_types.replace(",", ", ")
@@ -367,15 +339,9 @@ Return ONLY a valid JSON array — no markdown, no prose:
 ]"""
 
     try:
-        import anthropic
-        client = anthropic.Anthropic(api_key=_api_key)
-        response = client.messages.create(
-            model=model,
-            max_tokens=3000,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        raw = _strip_fences(response.content[0].text.strip())
-        return json.loads(raw)
+        data, used = complete_json(prompt, max_tokens=3000, expect=list, validate=_valid_questions, api_key=api_key, prefer_model=model)
+        logger.info("%s answered by %s", __name__, used)
+        return data
     except Exception as exc:
         logger.error("generate_assessment_questions failed: %s", exc)
         return []
@@ -384,6 +350,29 @@ Return ONLY a valid JSON array — no markdown, no prose:
 # ──────────────────────────────────────────────────────────────────
 #  Private helpers
 # ──────────────────────────────────────────────────────────────────
+
+def _valid_single(d: dict):
+    float(d["score"])
+    return d
+
+
+def _valid_project(d: dict):
+    float(d["score"])
+    return d
+
+
+def _valid_batch(items: list):
+    if not items or not all(isinstance(i, dict) and "points_earned" in i for i in items):
+        raise ValueError("bad grading batch")
+    return items
+
+
+def _valid_questions(items: list):
+    ok = [q for q in items if isinstance(q, dict) and str(q.get("body", "")).strip()]
+    if not ok:
+        raise ValueError("no usable questions")
+    return ok
+
 
 def _strip_fences(text: str) -> str:
     """Remove markdown code fences if present."""

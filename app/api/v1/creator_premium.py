@@ -104,7 +104,8 @@ async def plan_checkout(
         creator_amount=None, platform_amount=amount, user_id=user.id, metadata_json=meta,
     ))
     db.commit()
-    return {"authorization_url": init.get("authorization_url"), "reference": ref, "amount": amount, "currency": cur}
+    return {"authorization_url": init.get("authorization_url"), "access_code": init.get("access_code"),
+            "reference": ref, "amount": amount, "currency": cur}
 
 
 async def verify_plan_payment(db: Session, payment, gw) -> dict:
@@ -218,6 +219,10 @@ async def issue_certificate(
         issued_by_id=user.id, status=CertStatus.issued,
     )
     db.add(cert)
+    from app.services.notify import notify
+    notify(db, student.id, event="certificate.issued", kind="success", title="You have received a certificate",
+           body=f'A certificate for "{course.title}" has been issued to you.', details=[("Course", course.title), ("Certificate no.", cert.cert_number)],
+           link="/my-certificates", cta="View certificate")
     db.commit()
     db.refresh(cert)
     return _cert_dict(cert)

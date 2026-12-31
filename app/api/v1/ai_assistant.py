@@ -13,6 +13,7 @@ Responsiveness / resilience notes
 Public request/response shapes are unchanged.
 """
 import json
+from contextvars import ContextVar
 import logging
 import re
 import time
@@ -88,22 +89,21 @@ def clean_history(history: List[ChatMessage], message: str) -> List[dict]:
     return out
 
 
+_used_model: ContextVar = ContextVar("ai_used_model", default=None)
+
+
 async def _complete(cfg, system: str, messages: List[dict], max_tokens: int) -> str:
-    ai = cfg.ai_config
-    if ai.anthropic_api_key:
-        import anthropic
-        client = anthropic.AsyncAnthropic(api_key=ai.anthropic_api_key, timeout=PROVIDER_TIMEOUT_S, max_retries=1)
-        resp = await client.messages.create(model=ai.default_model, max_tokens=max_tokens,
-                                            system=system, messages=messages)
-        return "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
-    if ai.openai_api_key:
-        from openai import AsyncOpenAI
-        client = AsyncOpenAI(api_key=ai.openai_api_key, timeout=PROVIDER_TIMEOUT_S, max_retries=1)
-        resp = await client.chat.completions.create(
-            model="gpt-4o-mini", max_tokens=max_tokens,
-            messages=[{"role": "system", "content": system}] + messages)
-        return resp.choices[0].message.content or ""
-    raise HTTPException(status_code=503, detail="No AI provider configured")
+    """Multi-model completion: falls through Anthropic -> Haiku -> OpenAI -> Gemini on any failure."""
+    from app.services.ai_providers import acomplete_chat, AIUnavailable, build_chain
+    if not build_chain(cfg=cfg):
+        raise HTTPException(status_code=503, detail="No AI provider configured")
+    try:
+        text, used = await acomplete_chat(system, messages, max_tokens)
+    except AIUnavailable as e:
+        logger.error("All AI models failed: %s", e)
+        raise HTTPException(status_code=503, detail="The AI is unavailable right now. Please try again shortly.")
+    _used_model.set(used)
+    return text
 
 
 @router.post("/chat")
@@ -155,7 +155,7 @@ async def ai_chat(
         raise HTTPException(status_code=502, detail="AI assistant encountered an error")
 
     return {"reply": reply.strip() or "I couldn't come up with a response. Could you rephrase that?",
-            "model": cfg.ai_config.default_model}
+            "model": _used_model.get() or cfg.ai_config.default_model}
 
 
 @router.post("/grade-essay")
@@ -191,3 +191,12 @@ async def ai_grade_essay(
     except Exception as e:
         logger.error("AI grading error: %s", e)
         raise HTTPException(status_code=502, detail="AI grading failed")
+
+
+@router.get("/models/status")
+async def ai_models_status(user: User = Depends(get_current_user)):
+    """Admin: the fallback chain, which models are healthy/cooling down and the last error (no secrets)."""
+    if not user.is_admin():
+        raise HTTPException(status_code=403, detail="Admins only")
+    from app.services.ai_providers import status
+    return {"models": status()}

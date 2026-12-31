@@ -349,18 +349,53 @@ async def live_room(
     if not staff and not _can_access(s, user, db):
         raise HTTPException(403, "You don't have access to this session")
 
-    domain = os.getenv("LIVE_JITSI_DOMAIN", "meet.jit.si")
+    from app.services.live_rooms import build_room
+    cfg = build_room(room=s.room_name, user_id=user.id, display_name=user.name or user.username,
+                     moderator=staff, end_time=s.end_time)
+    public_url = f"https://{cfg['domain']}/{s.room_name}" if cfg["mode"] != "jaas" else None
     return {
         "provider": "jitsi",
-        "domain": domain,
-        "room": s.room_name,
-        "url": f"https://{domain}/{s.room_name}",
+        **cfg,
+        "url": public_url,
         "display_name": user.name or user.username,
         "is_moderator": staff,
         "title": s.title,
         "start_time": s.start_time,
         "end_time": s.end_time,
+        "recording_url": safe_web_url(s.recording_url) if staff else None,
     }
+
+
+class RecordingLink(BaseModel):
+    url: str
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def _clean(cls, v):
+        v = normalize_web_url(v)
+        if not v:
+            raise ValueError("A valid http(s) recording link is required")
+        return v
+
+
+@router.post("/schedules/{schedule_id}/recording", summary="Save the recording link of a session (staff)")
+async def save_recording_link(
+    schedule_id: int,
+    payload: RecordingLink,
+    user: User  = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Called automatically from the live room when the provider reports a recording link, or by hand."""
+    s = db.query(Schedule).filter(Schedule.id == schedule_id).first()
+    if not s:
+        raise HTTPException(404, "Session not found")
+    if not (user.is_admin() or _is_schedule_staff(s, user, db)):
+        raise HTTPException(403, "Only the session host can save a recording")
+    s.recording_url = payload.url
+    db.commit()
+    if s.course_id:
+        cache.invalidate(f"attendance:schedules:{s.course_id}")
+    return {"ok": True, "recording_url": s.recording_url}
 
 
 @router.post("/check-in", summary="Self check-in using OTP code")

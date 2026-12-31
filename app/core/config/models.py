@@ -221,6 +221,8 @@ class AIConfig(BaseModel):
     openai_api_key: Optional[str] = None
     anthropic_api_key: Optional[str] = None
     google_api_key: Optional[str] = None
+    # Optional ordered fallback list, e.g. "anthropic:claude-sonnet-4-20250514,openai:gpt-4o-mini,google:gemini-2.0-flash"
+    model_chain: Optional[str] = None
     is_ai_enabled: bool = False
     default_model: str = "claude-sonnet-4-20250514"
     embedding_model: str = "text-embedding-ada-002"

@@ -50,14 +50,14 @@
           </td>
         </tr>
       </table>
-        <span class="header-icon">📋</span>
+        
       </div>
 
       <!-- Body -->
       <div class="body">
         <span class="role-badge">Application Update</span>
         <h1>Hi {{ user_name }},</h1>
-        <p>Thank you for applying to join <strong>{{ site_name }}</strong> as a <strong>{{ role }}</strong>. We truly appreciate your interest and the time you put into your application.</p>
+        <p>Thank you for applying to join <strong>{{ site_name }}</strong>as a <strong>{{ role }}</strong>. We truly appreciate your interest and the time you put into your application.</p>
         <p>After careful consideration, we're unable to approve your application at this time.</p>
 
         {% if reason %}
@@ -73,7 +73,7 @@
 
         <div class="continue-box">
           <p>
-            🎓 In the meantime, keep learning on {{ site_name }} as a student.<br>
+             In the meantime, keep learning on {{ site_name }} as a student.<br>
             Explore our course catalogue: <a href="{{ courses_url | default('#') }}" class="continue-link">Browse Courses →</a>
           </p>
         </div>

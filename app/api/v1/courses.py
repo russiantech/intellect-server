@@ -3,10 +3,13 @@
 import copy
 import logging
 import os
+import time
 import uuid
 from typing import Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile
+from pydantic import BaseModel
+
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse
 from slugify import slugify
 from sqlalchemy import case, func, or_
@@ -74,62 +77,134 @@ logger = logging.getLogger(__name__)
 
 
 # ── Secure content serving ────────────────────────────────────────────────────
-# v2
+# v3 — entitlement via the signed token; downloads only when the instructor allows them
+_VIEWABLE_INLINE = {"video", "audio", "pdf", "image"}
+
+
+def _office_ok(mime) -> bool:
+    from app.services import office_preview as op
+    return op.available() and op.is_previewable(mime)
+_SIGNED_CACHE: dict = {}          # content_id -> (expires_epoch, signed_url); saves a storage round-trip per range request
+
+
+def _is_course_staff(db: Session, user: Optional[User], course) -> bool:
+    """Admin, the course owner, or a tutor approved for the course."""
+    if user is None:
+        return False
+    if user.is_admin() or (course is not None and course.creator_id == user.id):
+        return True
+    if course is not None and user.has_role("tutor"):
+        from app.models.misc import TutorAssignment
+        from app.enums.core import TutorAssignmentStatus
+        return db.query(TutorAssignment.id).filter(
+            TutorAssignment.tutor_id == user.id, TutorAssignment.course_id == course.id,
+            TutorAssignment.status == TutorAssignmentStatus.approved,
+        ).first() is not None
+    return False
+
+
+def _can_open_topic(db: Session, user: Optional[User], topic) -> bool:
+    if topic.is_free_preview:
+        return True
+    if user is None:
+        return False
+    if _is_course_staff(db, user, topic.course):
+        return True
+    return db.query(Enrollment.id).filter(Enrollment.user_id == user.id, Enrollment.course_id == topic.course_id).first() is not None
+
+
 @router.get("/serve/{token}")
-async def serve_content(token: str, db: Session = Depends(get_db)):
+async def serve_content(token: str, request: Request, db: Session = Depends(get_db)):
     content_id, user_id = _verify_content_token(token)
 
     tc = db.query(TopicContent).filter(TopicContent.id == content_id).first()
     if not tc:
         raise HTTPException(status_code=404, detail="Content not found")
-
     topic = db.query(Topic).filter(Topic.id == tc.topic_id).first()
     if not topic:
         raise HTTPException(status_code=404, detail="Topic not found")
 
-    if not topic.is_free_preview:
-        enrolled = db.query(Enrollment).filter(
-            Enrollment.user_id == user_id, Enrollment.course_id == topic.course_id,
-        ).first()
-        user = db.query(User).filter(User.id == user_id).first()
-        is_admin = user and user.is_admin()
-        is_creator = topic.course and topic.course.creator_id == user_id
-        if not enrolled and not is_admin and not is_creator:
-            raise HTTPException(status_code=403, detail="Access denied")
+    user = db.query(User).filter(User.id == user_id).first() if user_id else None
+    if not _can_open_topic(db, user, topic):
+        raise HTTPException(status_code=403, detail="Access denied")
 
     if tc.body is not None:
         return {"content_type": "text", "title": tc.title, "body": tc.body}
-
     if not tc.file_path:
         raise HTTPException(status_code=404, detail="No file attached to this content")
 
-    # New cloud-stored content: file_path is the provider URL — sign + redirect.
-    # The HMAC token above is the entitlement check; this signed URL is the
-    # short-lived (5 min) transport layer so it can't be shared/cached.
-    if tc.file_path.startswith("http"):
-        signed = create_signed_url(tc.file_path, folder="courses/content", expires_in=300)
-        return RedirectResponse(url=signed, status_code=302)
+    # Download policy. Staff can always fetch; everyone else only what the instructor allowed.
+    staff = _is_course_staff(db, user, topic.course)
+    ctype = str(getattr(tc.content_type, "value", tc.content_type))
+    wants_download = request.query_params.get("dl") == "1"
+    if not staff and not tc.allow_download and (wants_download or ctype not in _VIEWABLE_INLINE):
+        raise HTTPException(status_code=403, detail="The instructor has not allowed downloading this file")
 
-    # Legacy local-disk rows only (pre-migration) — unchanged behavior
+    headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+
+    # Cloud-stored content: file_path is the provider URL — sign + redirect (5 min).
+    if tc.file_path.startswith("http"):
+        now = time.time()
+        hit = _SIGNED_CACHE.get(tc.id)
+        if hit and hit[0] > now:
+            signed = hit[1]
+        else:
+            signed = create_signed_url(tc.file_path, folder="courses/content", expires_in=300)
+            if len(_SIGNED_CACHE) > 2000:
+                _SIGNED_CACHE.clear()
+            _SIGNED_CACHE[tc.id] = (now + 240, signed)
+        return RedirectResponse(url=signed, status_code=302, headers=headers)
+
+    # Legacy local-disk rows only (pre-migration)
     cfg = get_app_config()
     file_path = os.path.join(cfg.storage_config.filesystem_base_path, "courses", "content", tc.file_path)
     if not os.path.exists(file_path):
         raise HTTPException(status_code=404, detail="File not found on server")
     return FileResponse(
-        path=file_path,
-        media_type=tc.mime_type or "application/octet-stream",
-        filename=tc.title or tc.file_path,
-        headers={
-            "Cache-Control": "no-store, no-cache, must-revalidate, private",
-            "Pragma": "no-cache",
-            "X-Frame-Options": "SAMEORIGIN",
-            "Content-Security-Policy": "default-src 'self'",
-            "X-Content-Type-Options": "nosniff",
-        },
+        path=file_path, media_type=tc.mime_type or "application/octet-stream", filename=tc.title or tc.file_path,
+        content_disposition_type="attachment" if wants_download else "inline",
+        headers={**headers, "Pragma": "no-cache", "X-Frame-Options": "SAMEORIGIN"},
     )
 
 
 # ── Topic content ─────────────────────────────────────────────────────────────
+
+@router.get("/preview/{token}")
+async def preview_content(token: str, db: Session = Depends(get_db)):
+    """View-only PDF rendering of an Office/text file. Same entitlement as /serve; the original is never sent."""
+    from fastapi.concurrency import run_in_threadpool
+    from app.services import office_preview as op
+
+    content_id, user_id = _verify_content_token(token)
+    tc = db.query(TopicContent).filter(TopicContent.id == content_id).first()
+    topic = db.query(Topic).filter(Topic.id == tc.topic_id).first() if tc else None
+    if not tc or not topic or not tc.file_path:
+        raise HTTPException(status_code=404, detail="Content not found")
+    user = db.query(User).filter(User.id == user_id).first() if user_id else None
+    if not _can_open_topic(db, user, topic):
+        raise HTTPException(status_code=403, detail="Access denied")
+    if not op.is_previewable(tc.mime_type):
+        raise HTTPException(status_code=415, detail="This file type has no in-app preview")
+    if not op.available():
+        raise HTTPException(status_code=501, detail="In-app preview is not enabled on this server")
+
+    if tc.file_path.startswith("http"):
+        source = tc.file_path
+        factory = lambda: create_signed_url(tc.file_path, folder="courses/content", expires_in=300)  # noqa: E731
+    else:
+        cfg = get_app_config()
+        source = os.path.join(cfg.storage_config.filesystem_base_path, "courses", "content", tc.file_path)
+        factory = None
+        if not os.path.exists(source):
+            raise HTTPException(status_code=404, detail="File not found on server")
+    try:
+        pdf = await run_in_threadpool(op.render_pdf, content_id=tc.id, size=tc.file_size_bytes,
+                                      mime=tc.mime_type, source=source, signed_url_factory=factory)
+    except RuntimeError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    return FileResponse(pdf, media_type="application/pdf", content_disposition_type="inline",
+                        headers={"Cache-Control": "private, max-age=600", "X-Content-Type-Options": "nosniff"})
+
 
 @router.get("/{course_id}/topics/{topic_id}/content")
 async def get_topic_content(
@@ -139,42 +214,38 @@ async def get_topic_content(
     db: Session = Depends(get_db),
 ):
     """
-    Return the content items for a topic.
-    Free previews are accessible anonymously; paid content requires enrollment.
-    Anonymous users receive direct (unsigned) URLs for preview files.
-    Authenticated users receive short-lived HMAC-signed token URLs.
+    Content items of a topic. Free previews are open to anyone; otherwise the user must be enrolled,
+    admin, the course owner or an approved tutor. Every file is delivered through a short-lived signed
+    serve URL (never the raw storage URL).
     """
-    topic = db.query(Topic).filter(
-        Topic.id == topic_id, Topic.course_id == course_id,
-    ).first()
+    topic = db.query(Topic).filter(Topic.id == topic_id, Topic.course_id == course_id).first()
     if not topic:
         raise HTTPException(status_code=404, detail="Topic not found")
 
     if not topic.is_free_preview:
         if user is None:
             raise HTTPException(status_code=401, detail="Authentication required")
-        enrolled = db.query(Enrollment).filter(
-            Enrollment.user_id == user.id,
-            Enrollment.course_id == course_id,
-        ).first()
-        if not enrolled and not user.is_admin():
+        if not _can_open_topic(db, user, topic):
             raise HTTPException(status_code=403, detail="Enrollment required")
 
+    staff = _is_course_staff(db, user, topic.course)
+    uid = user.id if user else 0
+
     def _item(c: TopicContent) -> dict:
-        is_text = c.content_type == CT.text or (
-            getattr(c, "body", None) is not None and not c.file_path
-        )
-        if user is None:
-            url = None if is_text else _absolute_url(c.file_path, "courses/content")
-        else:
-            url = None if is_text else _make_content_token_url(c, user.id)
+        is_text = c.content_type == CT.text or (getattr(c, "body", None) is not None and not c.file_path)
         return {
             "id": c.id,
             "title": c.title,
             "content_type": c.content_type,
-            "url": url,
+            "url": None if is_text else _make_content_token_url(c, uid),
             "body": getattr(c, "body", None) if is_text else None,
             "duration_seconds": getattr(c, "duration_seconds", None),
+            "mime_type": c.mime_type,
+            "file_size_bytes": c.file_size_bytes,
+            "allow_download": bool(c.allow_download),
+            "can_download": bool(c.allow_download or staff),
+            "preview_url": (_make_content_token_url(c, uid).replace("/serve/", "/preview/")
+                            if (not is_text and c.file_path and _office_ok(c.mime_type)) else None),
             "order_index": c.order_index,
         }
 
@@ -184,6 +255,32 @@ async def get_topic_content(
         "description": topic.description,
         "contents": [_item(c) for c in sorted(topic.contents, key=lambda x: x.order_index)],
     }
+
+
+class ContentSettings(BaseModel):
+    allow_download: Optional[bool] = None
+    title: Optional[str] = None
+
+
+@router.patch("/{course_id}/topics/{topic_id}/content/{content_id}/settings")
+async def update_content_settings(
+    course_id: int, topic_id: int, content_id: int, payload: ContentSettings,
+    user: User = Depends(get_current_verified_user), db: Session = Depends(get_db),
+):
+    """Instructor switch: may students download this file? (default: no)."""
+    tc = db.query(TopicContent).filter(TopicContent.id == content_id, TopicContent.topic_id == topic_id).first()
+    topic = db.query(Topic).filter(Topic.id == topic_id, Topic.course_id == course_id).first()
+    if not tc or not topic:
+        raise HTTPException(status_code=404, detail="Content not found")
+    if topic.course.creator_id != user.id and not user.is_admin():
+        raise HTTPException(status_code=403, detail="Access denied")
+    if payload.allow_download is not None:
+        tc.allow_download = payload.allow_download
+    if payload.title is not None and payload.title.strip():
+        tc.title = payload.title.strip()[:255]
+    db.commit()
+    _invalidate_course_caches(course_id, slug=topic.course.slug)
+    return {"id": tc.id, "title": tc.title, "allow_download": bool(tc.allow_download)}
 
 
 # ── Text content authoring ────────────────────────────────────────────────────
@@ -658,9 +755,8 @@ async def list_courses(
             subqueryload(Course.categories),
             subqueryload(Course.tags),
             joinedload(Course.creator),
-            subqueryload(Course.lessons).subqueryload(Lesson.topics),  # Eager load lessons+topics
-            subqueryload(Course.enrollments),
-            subqueryload(Course.feedbacks),
+            # lessons / enrollments / feedbacks are only ever *counted* in the listing: they are aggregated in
+            # one query below instead of loading every row (big courses used to drag thousands of rows).
         )
         .filter(Course.id.in_(matching_ids))
         .order_by(order_map)
@@ -673,31 +769,19 @@ async def list_courses(
     # Pre-compute user's enrollments for all courses in one dict
     enrollment_map = {}   # per-user fields are overlaid after caching (see _overlay_enrollment)
     
-    # Pre-compute feedback stats (avg_rating, count) for all courses
-    # v2
-    rows = (
-        db.query(
-            Feedback.course_id,
-            func.avg(Feedback.rating),
-            func.count(Feedback.id),
-        )
-        .filter(Feedback.course_id.in_(course_ids))
-        .group_by(Feedback.course_id)
-        .all()
-    )
-    feedback_stats = {
-        cid: (round(float(avg), 1) if avg else None, cnt)
-        for cid, avg, cnt in rows
-    }
-        
-    # Pre-compute topic counts for all courses
-    topic_counts = dict(
-        db.query(Topic.course_id, func.count(Topic.id))
-        .join(Lesson, Topic.lesson_id == Lesson.id)
-        .filter(Lesson.course_id.in_(course_ids))
-        .group_by(Topic.course_id)
-        .all()
-    )
+    # One round-trip for every per-course aggregate (lessons, topics, enrollments, rating, feedback count).
+    from sqlalchemy import select
+    _lc = select(func.count(Lesson.id)).where(Lesson.course_id == Course.id).correlate(Course).scalar_subquery()
+    _tc = (select(func.count(Topic.id)).select_from(Topic).join(Lesson, Topic.lesson_id == Lesson.id)
+           .where(Lesson.course_id == Course.id).correlate(Course).scalar_subquery())
+    _ec = select(func.count(Enrollment.id)).where(Enrollment.course_id == Course.id).correlate(Course).scalar_subquery()
+    _fa = select(func.avg(Feedback.rating)).where(Feedback.course_id == Course.id).correlate(Course).scalar_subquery()
+    _fc = select(func.count(Feedback.id)).where(Feedback.course_id == Course.id).correlate(Course).scalar_subquery()
+    agg_rows = db.query(Course.id, _lc, _tc, _ec, _fa, _fc).filter(Course.id.in_(course_ids)).all()
+    lesson_counts = {r[0]: r[1] or 0 for r in agg_rows}
+    topic_counts  = {r[0]: r[2] or 0 for r in agg_rows}
+    enroll_counts = {r[0]: r[3] or 0 for r in agg_rows}
+    feedback_stats = {r[0]: (round(float(r[4]), 1) if r[4] else None, r[5] or 0) for r in agg_rows}
 
     # ── Build response ────────────────────────────────────────────
     response = {
@@ -708,6 +792,8 @@ async def list_courses(
                 _enrollment_map=enrollment_map,
                 _feedback_stats=feedback_stats,
                 _topic_counts=topic_counts,
+                _lesson_counts=lesson_counts,
+                _enroll_counts=enroll_counts,
             ) 
             for c in courses
         ],
@@ -719,7 +805,7 @@ async def list_courses(
 
     # ── Store the shared response in cache ────────────────────────
     if shared:
-        cache.set(cache_key, _to_cacheable(response), ttl=300)
+        cache.set(cache_key, _to_cacheable(response), ttl=600)
 
     return _overlay_enrollment(response, current_user, db)
 
@@ -1079,24 +1165,93 @@ async def update_course(
     return _course_dict(course, user)
 
 
+def _course_url(course) -> str:
+    return f"{get_app_config().hosting_config.frontend_url}/courses/{course.slug}"
+
+
+def _publish(course, approver_id) -> None:
+    from datetime import datetime, timezone
+    course.status = CourseStatus.published
+    course.approved_by_id = approver_id
+    course.approved_at = datetime.now(timezone.utc)
+    course.rejection_reason = None
+
+
+@router.get("/{course_id}/review-report")
+async def course_review_report(course_id: int, user: User = Depends(get_current_verified_user), db: Session = Depends(get_db)):
+    """Run the automated review now. Creators use it as a readiness check before submitting; admins see the same list."""
+    from app.services.course_review import review_course
+    course = db.query(Course).filter(Course.id == course_id).first()
+    if not course:
+        raise HTTPException(status_code=404, detail="Course not found")
+    if course.creator_id != user.id and not user.is_admin():
+        raise HTTPException(status_code=403, detail="Not your course")
+    return review_course(course, db, use_ai=bool(user.is_admin()))
+
+
 @router.post("/{course_id}/submit-for-approval")
 async def submit_for_approval(
     course_id: int,
     user: User = Depends(get_current_verified_user),
     db: Session = Depends(get_db),
 ):
+    """Submit (or re-submit) a course for review.
+
+    Allowed from draft, rejected and pending. Re-submitting a pending course after more edits refreshes the request
+    instead of being refused. The automated review runs first: missing basics are returned to the creator, anything
+    suspicious goes to an admin, and a clean course is published straight away when auto-approval is on.
+    """
+    import json
+    from datetime import datetime, timezone
+    from app.services import payouts as _settings
+    from app.services.course_review import review_course
+    from app.services.notify import notify, admin_ids
+
     course = db.query(Course).filter(Course.id == course_id).first()
     if not course:
         raise HTTPException(status_code=404, detail="Course not found")
     if course.creator_id != user.id and not user.is_admin():
         raise HTTPException(status_code=403, detail="Not your course")
+    if course.status == CourseStatus.published:
+        raise HTTPException(status_code=400, detail=f"This course is {course.status.value if hasattr(course.status, 'value') else course.status} and does not need approval")
 
-    course.status = CourseStatus.pending
+    resubmission = course.status == CourseStatus.pending
+    report = review_course(course, db)
+    if report["blockers"]:
+        raise HTTPException(status_code=422, detail={"message": "Fix these issues before submitting for review", "report": report})
+
+    course.review_report = json.dumps(report)
+    course.review_submitted_at = datetime.now(timezone.utc)
+    link_admin = f"/admin/courses?review={course.id}"
+    auto = bool(_settings.settings(db).get("course_auto_approve")) and report["auto_approvable"]
+    if auto:
+        _publish(course, None)
+        notify(db, course.creator_id or user.id, event="course.auto_approved", kind="success",
+               title="Your course is now live", body=f'"{course.title}" passed the automated review and has been published.',
+               details=[("Course", course.title)], link=f"/courses/{course.slug}", cta="View course")
+        notify(db, admin_ids(db), event="course.auto_approved_admin", title="Course auto-approved",
+               body=f'"{course.title}" passed the automated review and was published.', email=False, link=link_admin)
+        message = "Your course passed the review and is now live"
+    else:
+        course.status = CourseStatus.pending
+        creator = course.creator or user
+        notify(db, creator.id, event="course.submitted", title="Course submitted for review",
+               body=f'"{course.title}" has been {"re-submitted" if resubmission else "submitted"} and is waiting for review. We will notify you of the outcome.',
+               details=[("Course", course.title)], link="/creator/courses", email=True)
+        issues = [i for i in report["issues"] if i["severity"] in ("flag", "warning")][:6]
+        notify(db, admin_ids(db), event="course.review_requested",
+               title="Course re-submitted for review" if resubmission else "Course awaiting review",
+               body=f'"{course.title}" by {creator.name or creator.username} is waiting for review.'
+                    + (f" Automated review: {report['flags']} flag(s), {report['warnings']} suggestion(s)." if report["flags"] or report["warnings"] else " Automated review found no issues."),
+               details=[("Course", course.title), ("Creator", creator.name or creator.username), ("Automated review", report["verdict"])]
+                       + [(i["severity"].capitalize(), i["message"]) for i in issues],
+               link=link_admin, cta="Review course")
+        message = "Course re-submitted for admin approval" if resubmission else "Course submitted for admin approval"
     db.commit()
 
-    # Status change affects listing (pending filter) and detail badge
     _invalidate_course_caches(course_id, slug=course.slug)
-    return SuccessResponse(message="Course submitted for admin approval")
+    return {"success": True, "message": message, "status": course.status.value if hasattr(course.status, "value") else course.status,
+            "auto_approved": auto, "report": report}
 
 
 @router.post("/{course_id}/approve", dependencies=[Depends(require_admin)])
@@ -1107,33 +1262,28 @@ async def approve_course(
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    from datetime import datetime, timezone
+    from app.services.notify import notify
 
     course = db.query(Course).filter(Course.id == course_id).first()
     if not course:
         raise HTTPException(status_code=404, detail="Course not found")
 
     if payload.approved:
-        course.status = CourseStatus.published
-        course.approved_by_id = admin.id
-        course.approved_at = datetime.now(timezone.utc)
-        course.rejection_reason = None
+        _publish(course, admin.id)
         if course.creator:
-            cfg = get_app_config()
-            url = f"{cfg.hosting_config.frontend_url}/courses/{course.slug}"
-            background_tasks.add_task(
-                send_course_approved_email,
-                course.creator.email, course.creator.name, course.title, url,
-            )
+            notify(db, course.creator.id, event="course.approved", kind="success", title="Your course has been approved",
+                   body=f'"{course.title}" has been approved and is now live.', details=[("Course", course.title)],
+                   link=f"/courses/{course.slug}", cta="View course", email=False, sms=f'Intellect: your course "{course.title[:60]}" is now live.')
+            background_tasks.add_task(send_course_approved_email, course.creator.email, course.creator.name, course.title, _course_url(course))
     else:
         course.status = CourseStatus.rejected
         course.rejection_reason = payload.rejection_reason
         if course.creator:
-            background_tasks.add_task(
-                send_course_rejected_email,
-                course.creator.email, course.creator.name,
-                course.title, payload.rejection_reason or "",
-            )
+            notify(db, course.creator.id, event="course.rejected", kind="error", title="Your course needs changes",
+                   body=f'"{course.title}" was not approved.' + (f" Reason: {payload.rejection_reason}" if payload.rejection_reason else ""),
+                   details=[("Course", course.title), ("Reason", payload.rejection_reason or "-")],
+                   link=f"/creator/courses/{course.id}/edit", cta="Edit course", email=False)
+            background_tasks.add_task(send_course_rejected_email, course.creator.email, course.creator.name, course.title, payload.rejection_reason or "")
 
     db.commit()
 
@@ -1241,6 +1391,7 @@ async def upload_topic_content(
     topic_id: int,
     file: UploadFile = File(...),
     content_type_hint: Optional[str] = Query(None),
+    allow_download: bool = Query(False),
     user: User = Depends(get_current_verified_user),
     db: Session = Depends(get_db),
 ):
@@ -1266,14 +1417,14 @@ async def upload_topic_content(
     if "video" in mime: ct = CT_model.video
     elif "pdf" in mime: ct = CT_model.pdf
     elif "image" in mime: ct = CT_model.image
-    elif "powerpoint" in mime or "presentation" in mime: ct = CT_model.ppt
+    elif "powerpoint" in mime or "presentation" in mime or mime == "application/vnd.oasis.opendocument.presentation": ct = CT_model.ppt
     elif "audio" in mime: ct = CT_model.audio
     else: ct = CT_model.doc
 
     tc = TopicContent(
         title=file.filename, content_type=ct,
         file_path=url, mime_type=mime,           # file_path now holds the URL
-        file_size_bytes=len(content),
+        file_size_bytes=len(content), allow_download=allow_download,
         topic_id=topic_id, order_index=len(topic.contents),
     )
     db.add(tc); db.commit(); db.refresh(tc)
@@ -1281,7 +1432,7 @@ async def upload_topic_content(
 
     return {
         "id": tc.id, "title": file.filename, "content_type": ct,
-        "url": url, "mime_type": mime, "order_index": tc.order_index,
+        "url": None, "mime_type": mime, "order_index": tc.order_index, "allow_download": bool(tc.allow_download),
     }
 
 @router.delete("/{course_id}/topics/{topic_id}/content/{content_id}")

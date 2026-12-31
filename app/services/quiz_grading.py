@@ -22,6 +22,19 @@ from app.enums import QuizQuestionType
 logger = logging.getLogger(__name__)
 
 
+def _parse_multi(response: str) -> set:
+    """Accept either a JSON array (`["a","b"]`, used by the course player) or comma-separated text."""
+    r = (response or "").strip()
+    if r.startswith("["):
+        try:
+            v = json.loads(r)
+            if isinstance(v, list):
+                return {str(x).strip() for x in v if str(x).strip()}
+        except Exception:
+            pass
+    return {s.strip() for s in r.split(",") if s.strip()}
+
+
 def auto_grade_quiz(quiz, answers: dict[int, str]) -> tuple[float, float, list[dict]]:
     """
     Auto-grade a quiz attempt for MCQ, true_false, fill_blank, and multi_select.
@@ -87,7 +100,7 @@ def _grade_questions(questions, answers: dict[int, str]) -> tuple[float, float, 
                 correct_set = set(json.loads(q.correct_answer or "[]"))
             except Exception:
                 correct_set = set()
-            chosen = {s.strip() for s in response.split(",") if s.strip()}
+            chosen = _parse_multi(response)
             if correct_set:
                 if q.partial_credit:
                     overlap = len(chosen & correct_set)

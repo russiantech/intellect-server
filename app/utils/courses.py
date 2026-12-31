@@ -78,6 +78,16 @@ ALLOWED_MEDIA = {
     "application/vnd.ms-powerpoint",
     "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     "audio/mpeg", "audio/wav",
+    # documents (rendered in-app as a view-only PDF)
+    "application/msword",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.ms-excel",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.presentationml.slideshow",
+    "application/vnd.oasis.opendocument.text",
+    "application/vnd.oasis.opendocument.presentation",
+    "application/vnd.oasis.opendocument.spreadsheet",
+    "application/rtf", "text/plain", "text/csv",
 }
 
 _INTERVAL_LABELS = {
@@ -594,9 +604,12 @@ def _course_dict(
     course, user: Optional = None, 
     _enrollment_map: Optional[Dict[int, object]] = None,
     _feedback_stats: Optional[Dict[int, tuple]] = None,
-    _topic_counts: Optional[Dict[int, int]] = None) -> dict:
+    _topic_counts: Optional[Dict[int, int]] = None,
+    _lesson_counts: Optional[Dict[int, int]] = None,
+    _enroll_counts: Optional[Dict[int, int]] = None) -> dict:
     """
     Optimized course dict with optional pre-computed stats.
+    _lesson_counts / _enroll_counts avoid loading every lesson / enrollment row just to count them.
     
     Args:
         _enrollment_map: dict mapping course_id -> enrollment for the current user
@@ -656,9 +669,9 @@ def _course_dict(
         "creator":                   _mini_user(course.creator) if course.creator else None,
         "categories":                [{"id": c.id, "title": c.title, "slug": c.slug} for c in course.categories],
         "tags":                      [{"id": t.id, "name": t.name} for t in course.tags],
-        "lessons_count":             len(course.lessons),
+        "lessons_count":             _lesson_counts.get(course.id, 0) if _lesson_counts is not None else len(course.lessons),
         "topics_count":              topics_count,
-        "enrolled_count":            len(course.enrollments),
+        "enrolled_count":            _enroll_counts.get(course.id, 0) if _enroll_counts is not None else len(course.enrollments),
         "avg_rating":                avg_rating,
         "feedback_count":            feedback_count,
         "is_enrolled":               enrollment is not None,

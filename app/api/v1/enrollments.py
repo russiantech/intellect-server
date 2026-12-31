@@ -135,6 +135,9 @@ async def enroll_in_course(
 
     enrollment = Enrollment(user_id=user.id, course_id=course.id)
     db.add(enrollment)
+    db.flush()
+    from app.api.v1.payments import _notify_new_enrollment
+    _notify_new_enrollment(db, user.id, course.id)
     db.commit()
     db.refresh(enrollment)
 

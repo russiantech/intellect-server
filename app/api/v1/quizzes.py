@@ -143,6 +143,22 @@ def _can_manage(quiz: Quiz, user: User, db: Session) -> bool:
     return bool(course and course.creator_id == user.id)
 
 
+def _clean_quiz_questions(items) -> list:
+    """Validate + normalise questions with the same rules as lesson assessments (one source of truth)."""
+    from app.api.v1.lesson_assessments import _clean_question
+    from app.schemas.lesson_assessments import LessonAssessmentQuestionCreate, LessonAssessmentOptionCreate
+    cleaned = []
+    for i, q in enumerate(items):
+        la = LessonAssessmentQuestionCreate(
+            body=q.body, question_type=q.question_type,
+            options=[LessonAssessmentOptionCreate(text=o.text, is_correct=o.is_correct) for o in (q.options or [])] or None,
+            correct_answer=q.correct_answer, explanation=q.explanation, marks=q.marks,
+            partial_credit=q.partial_credit, order_index=i,
+        )
+        cleaned.append(_clean_question(la, i))
+    return cleaned
+
+
 # ══════════════════════════════════════════════════════════════════
 #  Student Routes
 # ══════════════════════════════════════════════════════════════════
@@ -163,9 +179,8 @@ async def get_topic_quiz(
         raise HTTPException(404, "Topic not found")
     _require_enrollment(topic, user, db)
 
-    quiz = db.query(Quiz).filter(
-        Quiz.topic_id == topic_id, Quiz.is_active == True
-    ).first()
+    quiz = (db.query(Quiz).filter(Quiz.topic_id == topic_id, Quiz.is_active == True)  # noqa: E712
+            .order_by(Quiz.id.desc()).first())          # newest active one, same rule as the manage view
     if not quiz:
         return {"quiz": None}
 
@@ -448,7 +463,10 @@ async def get_topic_quiz_for_creator(
     topic = db.query(Topic).filter(Topic.id == topic_id).first()
     if not topic:
         raise HTTPException(404, "Topic not found")
-    quiz = db.query(Quiz).filter(Quiz.topic_id == topic_id).first()
+    quiz = (db.query(Quiz).filter(Quiz.topic_id == topic_id, Quiz.is_active == True)  # noqa: E712
+            .order_by(Quiz.id.desc()).first())
+    if quiz and not _can_manage(quiz, user, db):
+        raise HTTPException(403, "Access denied")
     return {"quiz": _serialize_quiz(quiz, include_answers=True) if quiz else None}
 
 
@@ -466,10 +484,12 @@ async def create_topic_quiz(
     if not user.is_admin() and course.creator_id != user.id:
         raise HTTPException(403, "Access denied")
 
-    existing = db.query(Quiz).filter(Quiz.topic_id == topic_id).first()
-    if existing:
+    cleaned = _clean_quiz_questions(payload.questions)       # 422 before anything is touched
+    if not (payload.title or "").strip():
+        raise HTTPException(422, "Quiz title is required.")
+    for existing in db.query(Quiz).filter(Quiz.topic_id == topic_id, Quiz.is_active == True).all():  # noqa: E712
         existing.is_active = False
-        db.flush()
+    db.flush()
 
     quiz = Quiz(
         title=payload.title,
@@ -485,21 +505,11 @@ async def create_topic_quiz(
     db.add(quiz)
     db.flush()
 
-    for i, q in enumerate(payload.questions):
-        opts = (
-            [{"text": o.text, "is_correct": o.is_correct} for o in q.options]
-            if q.options else None
-        )
+    for i, q in enumerate(cleaned):
         db.add(QuizQuestion(
-            quiz_id=quiz.id,
-            body=q.body,
-            question_type=q.question_type,
-            options=opts,
-            correct_answer=q.correct_answer,
-            explanation=q.explanation,
-            marks=q.marks,
-            partial_credit=q.partial_credit,
-            order_index=q.order_index if q.order_index is not None else i,
+            quiz_id=quiz.id, body=q["body"], question_type=q["question_type"], options=q["options"],
+            correct_answer=q["correct_answer"], explanation=q["explanation"], marks=q["marks"],
+            partial_credit=q["partial_credit"], order_index=i,
         ))
 
     db.commit()
@@ -520,7 +530,10 @@ async def update_quiz(
     if not _can_manage(quiz, user, db):
         raise HTTPException(403, "Access denied")
 
-    quiz.title                   = payload.title
+    cleaned = _clean_quiz_questions(payload.questions)       # validate first; nothing is deleted on failure
+    if not (payload.title or "").strip():
+        raise HTTPException(422, "Quiz title is required.")
+    quiz.title                   = payload.title.strip()
     quiz.instructions            = payload.instructions
     quiz.pass_score              = payload.pass_score
     quiz.max_attempts            = payload.max_attempts
@@ -529,21 +542,11 @@ async def update_quiz(
     quiz.required_for_completion = payload.required_for_completion
 
     db.query(QuizQuestion).filter(QuizQuestion.quiz_id == quiz_id).delete()
-    for i, q in enumerate(payload.questions):
-        opts = (
-            [{"text": o.text, "is_correct": o.is_correct} for o in q.options]
-            if q.options else None
-        )
+    for i, q in enumerate(cleaned):
         db.add(QuizQuestion(
-            quiz_id=quiz_id,
-            body=q.body,
-            question_type=q.question_type,
-            options=opts,
-            correct_answer=q.correct_answer,
-            explanation=q.explanation,
-            marks=q.marks,
-            partial_credit=q.partial_credit,
-            order_index=q.order_index if q.order_index is not None else i,
+            quiz_id=quiz_id, body=q["body"], question_type=q["question_type"], options=q["options"],
+            correct_answer=q["correct_answer"], explanation=q["explanation"], marks=q["marks"],
+            partial_credit=q["partial_credit"], order_index=i,
         ))
 
     db.commit()
@@ -590,12 +593,13 @@ async def ai_generate_questions(
     cfg     = get_app_config()
     api_key = getattr(cfg.ai_config, "anthropic_api_key", "") or os.environ.get("ANTHROPIC_API_KEY", "")
 
-    questions = generate_quiz_questions(
-        topic_title=topic.title,
-        count=count,
-        question_types=question_types,
-        api_key=api_key,
+    from fastapi.concurrency import run_in_threadpool
+    from app.api.v1.lesson_assessments import _coerce_generated
+    drafts = await run_in_threadpool(
+        generate_quiz_questions, topic_title=topic.title, count=count,
+        question_types=question_types, api_key=api_key,
     )
+    questions = [c for c in (_coerce_generated(d) for d in drafts or []) if c][:count]
     if not questions:
         raise HTTPException(502, "AI generation failed — add questions manually")
     return {"questions": questions, "count": len(questions)}

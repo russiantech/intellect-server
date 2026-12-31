@@ -45,7 +45,7 @@ from app.models.quizzes import (
 
 # ── Payments & Enrollments ────────────────────────────────────────
 from app.models.payments import (
-    Payment, Enrollment, PathEnrollment, Discount, PayoutAccount, Payout, PlatformSetting,
+    Payment, Enrollment, PathEnrollment, Discount, DiscountTarget, PayoutEvent, PayoutAccount, Payout, PlatformSetting,
 )
 
 # ── Association tables ────────────────────────────────────────────
@@ -61,6 +61,8 @@ from app.models.association_tables import (
 )
 
 # ── Misc (messaging, partnerships, team) ─────────────────────────
+from app.models.calendar import CalendarEvent  # noqa: E402,F401
+
 # These are still in misc.py; import selectively to avoid circular deps.
 # Routes that need them import directly: from app.models.misc import X
 
@@ -99,7 +101,7 @@ __all__ = [
     # "Assessment", "LegacyQuestion", "LegacyAssessmentSubmission", "LegacyAnswer",
 
     # Payments
-    "Payment", "Enrollment", "PathEnrollment", "Discount", "PayoutAccount", "Payout", "PlatformSetting",
+    "Payment", "Enrollment", "PathEnrollment", "Discount", "DiscountTarget", "PayoutEvent", "PayoutAccount", "Payout", "PlatformSetting",
     
     # Messaging, partnerships, team
     "Notification", "Message", "Broadcast",

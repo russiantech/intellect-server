@@ -53,6 +53,9 @@ def setup_logging():
     root.addHandler(ch)
     root.addHandler(fh)
     logging.getLogger("watchfiles").setLevel(logging.WARNING)
+    # HTTP/2 + HTTP client internals log request headers at DEBUG, including API keys. Never below WARNING.
+    for noisy in ("hpack", "hpack.hpack", "httpcore", "httpcore.http2", "httpcore.connection", "httpx", "h2", "urllib3"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
     logging.getLogger("uvicorn.access").setLevel(logging.INFO)
 
 

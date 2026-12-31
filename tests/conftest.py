@@ -123,6 +123,6 @@ def H(user):
 def _clear_app_cache():
     """Process-wide cache must not leak between tests (ids repeat on each fresh in-memory DB)."""
     from app.core.performance.cache_config import cache
-    for prefix in ("community:", "recs:", "paths:", "attendance:", "agencies:", "courses:", "meta:", "creator:"):
+    for prefix in ("community:", "recs:", "paths:", "attendance:", "agencies:", "courses:", "meta:", "creator:", "assessments:"):
         cache.invalidate(prefix)
     yield
