@@ -1,6 +1,8 @@
 """Course popularity, likes, learner comments, and recommendations."""
 import logging
-from typing import Optional
+from typing import List, Optional
+
+from starlette.concurrency import run_in_threadpool
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -131,14 +133,88 @@ async def delete_comment(feedback_id: int, user: User = Depends(get_current_user
     return {"message": "Deleted"}
 
 
+TRACK_TYPES = {"view": 1.0, "click": 2.0, "search": 1.5, "like": 3.0, "checkout": 4.0}
+
+
+class TrackEvent(BaseModel):
+    type: str = Field(..., max_length=20)
+    course_id: Optional[int] = None
+    path_id: Optional[int] = None
+    category_id: Optional[int] = None
+    query: Optional[str] = Field(None, max_length=200)
+
+
+class TrackIn(BaseModel):
+    anon_id: Optional[str] = Field(None, min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    events: List[TrackEvent] = Field(..., max_length=20)
+
+
+def _actor(user, anon_id):
+    return f"u{user.id}" if user else f"a{anon_id or 'none'}"
+
+
+@router.post("/recommendations/track", status_code=204)
+async def track_interest(payload: TrackIn, user: Optional[User] = Depends(optional_user), db: Session = Depends(get_db)):
+    """Record what a visitor looks at so recommendations can adapt. First-party only; anonymous visitors use a random id
+    that is linked to their account when they sign in. Duplicate events within 10 minutes are ignored."""
+    from datetime import datetime, timedelta, timezone
+    from app.models.interest import InterestEvent
+    if not user and not payload.anon_id:
+        return
+    if user and payload.anon_id:       # sign-in: adopt what they did before logging in
+        db.query(InterestEvent).filter(InterestEvent.anon_id == payload.anon_id, InterestEvent.user_id.is_(None)).update(
+            {InterestEvent.user_id: user.id}, synchronize_session=False)
+    who = (InterestEvent.user_id == user.id) if user else (InterestEvent.anon_id == payload.anon_id)
+    since = datetime.now(timezone.utc) - timedelta(minutes=10)
+    seen = {(e.event_type, e.course_id, e.path_id, e.category_id, e.query) for e in
+            db.query(InterestEvent).filter(who, InterestEvent.created_at >= since).limit(200)}
+    for ev in payload.events:
+        if ev.type not in TRACK_TYPES or not (ev.course_id or ev.path_id or ev.category_id or ev.query):
+            continue
+        q = (ev.query or "").strip().lower()[:200] or None
+        key = (ev.type, ev.course_id, ev.path_id, ev.category_id, q)
+        if key in seen:
+            continue
+        seen.add(key)
+        db.add(InterestEvent(user_id=user.id if user else None, anon_id=None if user else payload.anon_id, event_type=ev.type,
+                             course_id=ev.course_id, path_id=ev.path_id, category_id=ev.category_id, query=q, weight=TRACK_TYPES[ev.type]))
+    try:
+        db.commit()
+    except Exception:      # unknown course/path id etc.: tracking must never surface an error to the visitor
+        db.rollback()
+        return
+    cache.invalidate(f"recs:{_actor(user, payload.anon_id)}:")
+    cache.invalidate(f"recpaths:{_actor(user, payload.anon_id)}:")
+
+
 @router.get("/recommendations/courses")
 async def recommended(
     limit: int = Query(8, ge=1, le=24), similar_to: Optional[int] = Query(None),
+    anon_id: Optional[str] = Query(None, max_length=64, pattern=r"^[A-Za-z0-9_-]+$"),
     user: Optional[User] = Depends(optional_user), db: Session = Depends(get_db),
 ):
-    key = f"recs:{user.id if user else 'anon'}:{similar_to or 0}:{limit}"
+    key = f"recs:{_actor(user, anon_id)}:{similar_to or 0}:{limit}"
     hit = cache.get(key)
     if hit is None:
-        hit = recommend(db, user.id if user else None, limit=limit, similar_to=similar_to)
+        hit = recommend(db, user.id if user else None, limit=limit, similar_to=similar_to, anon_id=anon_id)
+        if not similar_to and hit:
+            from app.services.recommender import interest_profile, ai_rerank
+            prof = interest_profile(db, user.id if user else None, anon_id)
+            hit = await run_in_threadpool(ai_rerank, hit, db, prof)   # falls back to the rule-based order on any failure
+        cache.set(key, hit, ttl=300)
+    return hit
+
+
+@router.get("/recommendations/paths")
+async def recommended_paths(
+    limit: int = Query(6, ge=1, le=12),
+    anon_id: Optional[str] = Query(None, max_length=64, pattern=r"^[A-Za-z0-9_-]+$"),
+    user: Optional[User] = Depends(optional_user), db: Session = Depends(get_db),
+):
+    from app.services.recommender import recommend_paths
+    key = f"recpaths:{_actor(user, anon_id)}:{limit}"
+    hit = cache.get(key)
+    if hit is None:
+        hit = recommend_paths(db, user.id if user else None, anon_id, limit)
         cache.set(key, hit, ttl=300)
     return hit

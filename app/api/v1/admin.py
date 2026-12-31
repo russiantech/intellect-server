@@ -5,7 +5,7 @@ from pydantic import BaseModel
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Query
 from sqlalchemy.orm import Session, joinedload
-from sqlalchemy import func
+from sqlalchemy import func, or_
 
 from app.db.database import get_db
 from app.models import (
@@ -968,15 +968,23 @@ async def admin_enroll_user(
 async def admin_list_certificates(
     user_id: Optional[int] = None,
     course_id: Optional[int] = None,
+    search: Optional[str] = Query(None, max_length=100),
+    page: int = Query(1, ge=1),
+    per_page: int = Query(50, ge=1, le=200),
     db: Session = Depends(get_db),
 ):
     from app.models import Certificate
     q = db.query(Certificate)
+    if search:
+        like = f"%{search.strip()}%"
+        q = q.join(User, User.id == Certificate.user_id).filter(or_(
+            Certificate.cert_number.ilike(like), User.name.ilike(like), User.email.ilike(like)))
     if user_id:
         q = q.filter(Certificate.user_id == user_id)
     if course_id:
         q = q.filter(Certificate.course_id == course_id)
-    certs = q.options(joinedload(Certificate.user), joinedload(Certificate.course)).all()
+    certs = (q.options(joinedload(Certificate.user), joinedload(Certificate.course))
+             .order_by(Certificate.id.desc()).offset((page - 1) * per_page).limit(per_page).all())
     from app.models import LearningPath
     pids = {c.path_id for c in certs if c.path_id and not c.course_id}
     ptitle = {r.id: r.title for r in db.query(LearningPath.id, LearningPath.title).filter(LearningPath.id.in_(pids))} if pids else {}

@@ -5,6 +5,7 @@ from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.api.deps.auth import require_admin, require_creator_or_admin
@@ -135,9 +136,14 @@ async def withdraw(
 @router.get("/admin/list")
 async def admin_list(
     status: Optional[str] = Query(None), page: int = Query(1, ge=1),
+    search: Optional[str] = Query(None, max_length=100),
     admin: User = Depends(require_admin), db: Session = Depends(get_db),
 ):
     q = db.query(Payout, User).join(User, User.id == Payout.user_id)
+    if search:
+        like = f"%{search.strip()}%"
+        q = q.filter(or_(User.name.ilike(like), User.email.ilike(like), User.username.ilike(like),
+                         Payout.reference.ilike(like), Payout.channel_reference.ilike(like)))
     if status == "manual":                       # everything an admin must pay out by hand
         q = q.filter(Payout.status.in_(("awaiting_manual", "manual_processing")))
     elif status:
@@ -148,7 +154,8 @@ async def admin_list(
         a = accts.get(uid)           # admins need the full number to pay manually; never exposed to anyone else
         return a and {"bank_name": a.bank_name, "account_name": a.account_name, "account_number": a.account_number}
     return [{**_payout(p), "user": {"id": u.id, "name": u.name, "username": u.username, "email": u.email},
-             "refund_rate": round(svc.refund_rate(db, u)[0], 4), "bank_details": _bank(u.id)} for p, u in rows]
+             "refund_rate": round(svc.refund_rate(db, u)[0], 4), "bank_details": _bank(u.id),
+             "account_frozen": bool(accts.get(u.id) and accts[u.id].frozen)} for p, u in rows]
 
 
 @router.post("/admin/{payout_id}/approve")

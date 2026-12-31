@@ -9,8 +9,8 @@ import uuid
 import logging
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query
-from sqlalchemy.orm import Session, joinedload
-from sqlalchemy import func, or_, text
+from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy import func, or_, text, case
 
 from app.db.database import get_db
 from app.models import User, Role
@@ -259,6 +259,7 @@ async def update_profile(
     cache.delete(f"users:public:{user.username.lower()}")
     # Also invalidate instructor listing — sort order or search may be affected
     cache.invalidate("users:instructors")
+    cache.delete("users:stats")
 
     return _user_to_dict(user)
 
@@ -345,46 +346,63 @@ async def upload_avatar(
 # ADMIN ENDPOINTS
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _like(term: str) -> str:
+    return "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
 @router.get("/", dependencies=[Depends(require_admin)])
 async def list_users(
     page: int = Query(1, ge=1),
     per_page: int = Query(20, ge=1, le=100),
-    search: Optional[str] = None,
-    role: Optional[str] = None,
+    search: Optional[str] = Query(None, max_length=100),
+    role: Optional[str] = Query(None, max_length=30),
     active: Optional[bool] = None,
+    verified: Optional[bool] = None,
+    sort: str = Query("newest", pattern="^(newest|oldest|name|last_seen)$"),
     db: Session = Depends(get_db),
 ):
-    """
-    Admin user listing — NOT cached. Admin data must be live.
-    Query optimized with single-pass filtering.
-    """
+    """Admin user listing (live, never cached). Roles are loaded in one extra query instead of one per row, and the
+    role filter is an EXISTS sub-query so multi-role users are never duplicated."""
     q = db.query(User)
     if search:
-        q = q.filter(or_(
-            User.name.ilike(f"%{search}%"),
-            User.email.ilike(f"%{search}%"),
-            User.username.ilike(f"%{search}%"),
-        ))
+        like = _like(search.strip())
+        q = q.filter(or_(User.name.ilike(like, escape="\\"), User.email.ilike(like, escape="\\"), User.username.ilike(like, escape="\\")))
     if role:
-        q = q.join(User.roles).filter(Role.name == role)
+        q = q.filter(User.roles.any(Role.name == role))
     if active is not None:
         q = q.filter(User.is_active == active)
+    if verified is not None:
+        q = q.filter(User.email_verified == verified)
 
     total = q.count()
+    order = {"newest": User.created_at.desc(), "oldest": User.created_at.asc(),
+             "name": func.lower(User.name).asc(), "last_seen": User.last_seen.desc().nullslast()}[sort]
     users = (
-        q.order_by(User.created_at.desc())
-        .offset((page - 1) * per_page)
-        .limit(per_page)
-        .all()
+        q.options(selectinload(User.roles)).order_by(order, User.id.desc())
+        .offset((page - 1) * per_page).limit(per_page).all()
     )
-
     return {
         "items": [_user_to_dict(u) for u in users],
-        "total": total,
-        "page": page,
-        "per_page": per_page,
+        "total": total, "page": page, "per_page": per_page,
         "pages": (total + per_page - 1) // per_page,
     }
+
+
+@router.get("/stats/summary", dependencies=[Depends(require_admin)])
+async def user_stats(db: Session = Depends(get_db)):
+    """Counts for the filter chips: one grouped query for roles plus one for status. Cached briefly."""
+    hit = cache.get("users:stats")
+    if hit is None:
+        from app.models.association_tables import user_role_assoc as user_roles
+        roles = dict(db.query(Role.name, func.count(user_roles.c.user_id)).outerjoin(user_roles, user_roles.c.role_id == Role.id).group_by(Role.name))
+        total, paused, unverified = db.query(
+            func.count(User.id),
+            func.coalesce(func.sum(case((User.is_active.is_(False), 1), else_=0)), 0),
+            func.coalesce(func.sum(case((User.email_verified.is_(False), 1), else_=0)), 0),
+        ).one()
+        hit = {"total": total, "paused": int(paused), "unverified": int(unverified), "roles": roles}
+        cache.set("users:stats", hit, ttl=30)
+    return hit
 
 
 @router.get("/{user_id}", dependencies=[Depends(require_admin)])
@@ -399,11 +417,22 @@ async def get_user(user_id: int, db: Session = Depends(get_db)):
 async def admin_update_user(
     user_id: int,
     payload: AdminUpdateUser,
+    admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
+    if user.id == admin.id:
+        if payload.is_active is False:
+            raise HTTPException(status_code=400, detail="You cannot pause your own account")
+        if payload.roles is not None and not ({"admin", "super_admin"} & set(payload.roles)):
+            raise HTTPException(status_code=400, detail="You cannot remove your own admin access")
+    if payload.roles is not None:
+        top = {"admin", "super_admin"}
+        before = {r.name for r in user.roles} & top
+        if (set(payload.roles) & top) != before and "super_admin" not in {r.name for r in admin.roles}:
+            raise HTTPException(status_code=403, detail="Only a super admin can grant or remove admin roles")
 
     old_username = user.username
 
@@ -412,6 +441,9 @@ async def admin_update_user(
 
     if payload.roles is not None:
         roles = db.query(Role).filter(Role.name.in_(payload.roles)).all()
+        missing = set(payload.roles) - {r.name for r in roles}
+        if missing:
+            raise HTTPException(status_code=400, detail=f"Unknown role: {', '.join(sorted(missing))}")
         user.roles = roles
 
     db.commit()
@@ -427,12 +459,16 @@ async def admin_update_user(
 
 
 @router.post("/{user_id}/toggle-active", dependencies=[Depends(require_admin)])
-async def toggle_user_active(user_id: int, db: Session = Depends(get_db)):
+async def toggle_user_active(user_id: int, admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """One switch: pauses an active account, restores a paused one."""
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
+    if user.id == admin.id:
+        raise HTTPException(status_code=400, detail="You cannot pause your own account")
     user.is_active = not user.is_active
     db.commit()
+    cache.delete("users:stats")
 
     # Active status affects public listings
     cache.delete(f"users:public:{user.username.lower()}")
@@ -440,7 +476,8 @@ async def toggle_user_active(user_id: int, db: Session = Depends(get_db)):
 
     return {
         "active": user.is_active,
-        "message": f"User {'activated' if user.is_active else 'deactivated'}",
+        "is_active": user.is_active,
+        "message": f"Account {'restored' if user.is_active else 'paused'}",
     }
 
 

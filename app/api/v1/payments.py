@@ -994,6 +994,7 @@ import httpx
 from typing import Optional
 from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, BackgroundTasks
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.db.database import get_db
@@ -1886,11 +1887,8 @@ def _discount_out(d, titles_c=None, titles_p=None):
     }
 
 
-@router.post("/discounts", status_code=201)
-async def create_discount(payload: DiscountCreate, user: User = Depends(require_creator_or_admin), db: Session = Depends(get_db)):
-    """Admins: any code (global or targeted). Creators/instructors: only for their own courses and paths."""
-    if db.query(Discount).filter(Discount.code == payload.code).first():
-        raise HTTPException(400, "Code already exists")
+def _resolve_scope(payload, user, db):
+    """Validate who may target what; returns (applies_to, course ids, path ids). Shared by create and edit."""
     cids = set(payload.course_ids or []) | ({payload.course_id} if payload.course_id else set())
     pids = set(payload.path_ids or []) | ({payload.path_id} if payload.path_id else set())
     is_admin = user.is_admin()
@@ -1910,6 +1908,15 @@ async def create_discount(payload: DiscountCreate, user: User = Depends(require_
         if not is_admin and (any(c.creator_id != user.id for c in courses) or any(p.owner_id != user.id for p in paths)):
             raise HTTPException(403, "You can only create discounts for your own courses and paths")
         applies_to = "course" if (len(cids) == 1 and not pids) else "path" if (len(pids) == 1 and not cids) else "selected"
+    return applies_to, cids, pids
+
+
+@router.post("/discounts", status_code=201)
+async def create_discount(payload: DiscountCreate, user: User = Depends(require_creator_or_admin), db: Session = Depends(get_db)):
+    """Admins: any code (global or targeted). Creators/instructors: only for their own courses and paths."""
+    if db.query(Discount).filter(Discount.code == payload.code).first():
+        raise HTTPException(400, "Code already exists")
+    applies_to, cids, pids = _resolve_scope(payload, user, db)
     d = Discount(
         code=payload.code, description=payload.description,
         discount_type=payload.discount_type, value=payload.value,
@@ -1957,10 +1964,13 @@ async def validate_discount(payload: DiscountValidate, db: Session = Depends(get
 async def list_discounts(
     page:     int = Query(1, ge=1),
     per_page: int = Query(20, ge=1, le=100),
+    search:   Optional[str] = Query(None, max_length=50),
     user:     User = Depends(require_creator_or_admin),
     db:       Session = Depends(get_db),
 ):
     q = db.query(Discount).filter(Discount.is_active == True, Discount.is_deleted == False)  # noqa: E712
+    if search:
+        q = q.filter(or_(Discount.code.ilike(f"%{search.strip()}%"), Discount.description.ilike(f"%{search.strip()}%")))
     if not user.is_admin():
         q = q.filter(Discount.created_by_id == user.id)
     total = q.count()
@@ -1974,6 +1984,32 @@ async def list_discounts(
         "items": [_discount_out(d, tc, tp) for d in items],
         "total": total, "page": page, "pages": (total + per_page - 1) // per_page,
     })
+
+
+@router.put("/discounts/{discount_id}")
+async def update_discount(discount_id: int, payload: DiscountCreate, user: User = Depends(require_creator_or_admin), db: Session = Depends(get_db)):
+    """Edit a discount after creating it. Usage so far is kept; the code stays unique; the new limit cannot be below uses so far."""
+    d = db.query(Discount).filter(Discount.id == discount_id, Discount.is_deleted == False).first()  # noqa: E712
+    if not d or (not user.is_admin() and d.created_by_id != user.id):
+        raise HTTPException(404, "Not found")
+    if payload.code != d.code and db.query(Discount.id).filter(Discount.code == payload.code, Discount.id != d.id).first():
+        raise HTTPException(400, "Code already exists")
+    if payload.max_uses is not None and payload.max_uses < (d.used_count or 0):
+        raise HTTPException(400, f"This code has already been used {d.used_count} time(s); the limit cannot be lower")
+    applies_to, cids, pids = _resolve_scope(payload, user, db)
+    d.code, d.description = payload.code, payload.description
+    d.discount_type, d.value = payload.discount_type, payload.value
+    d.max_uses, d.valid_from, d.valid_until = payload.max_uses, payload.valid_from, payload.valid_until
+    d.applies_to = applies_to
+    d.course_id = next(iter(cids)) if applies_to == "course" else None
+    d.path_id = next(iter(pids)) if applies_to == "path" else None
+    d.targets.clear()
+    db.flush()
+    if applies_to != "all":
+        d.targets.extend([DiscountTarget(course_id=i) for i in sorted(cids)] + [DiscountTarget(path_id=i) for i in sorted(pids)])
+    db.commit()
+    db.refresh(d)
+    return api_response(True, "Discount updated", {"id": d.id, "code": d.code, "applies_to": d.applies_to})
 
 
 @router.delete("/discounts/{discount_id}")

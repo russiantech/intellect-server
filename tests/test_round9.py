@@ -207,3 +207,126 @@ def test_free_enrolment_notifies_student_and_creator(client, make, db, jobs):
     assert r.status_code in (200, 201), r.text
     assert "You are enrolled" in [n.title for n in db.query(Notification).filter(Notification.user_id == st.id)]
     assert "New student enrolled" in [n.title for n in db.query(Notification).filter(Notification.user_id == cr.id)]
+
+
+# ── Recommendations from tracked behaviour ──────────────────────────────────
+from app.models import Category
+from app.models.interest import InterestEvent
+from app.services import recommender
+
+R = "/api/v1/recommendations"
+
+
+def _cat_course(make, db, creator, cat, **kw):
+    c = make.course(creator, **kw)
+    c.categories.append(cat); db.commit()
+    return c
+
+
+def test_tracking_then_recommending_anonymous_visitor(client, make, db):
+    cr = make.user("creator")
+    py, art = Category(title="Python", slug="python"), Category(title="Art", slug="art")
+    db.add_all([py, art]); db.commit()
+    a = _cat_course(make, db, cr, py, title="Python Basics")
+    b = _cat_course(make, db, cr, py, title="Python Advanced")
+    d = _cat_course(make, db, cr, art, title="Watercolour")
+    anon = "anon_test_visitor_1"
+    r = client.post(f"{R}/track", json={"anon_id": anon, "events": [
+        {"type": "view", "course_id": a.id}, {"type": "click", "course_id": a.id}, {"type": "search", "query": "python"}]})
+    assert r.status_code == 204
+    recs = client.get(f"{R}/courses", params={"anon_id": anon, "limit": 3}).json()
+    assert recs[0]["id"] in (a.id, b.id) and recs[-1]["id"] == d.id
+    assert "exploring" in recs[0]["reason"] or "searches" in recs[0]["reason"]
+
+
+def test_track_validates_and_dedupes_and_links_on_login(client, make, db):
+    cr, st = make.user("creator"), make.user("student")
+    c = make.course(cr)
+    anon = "anon_test_visitor_2"
+    body = {"anon_id": anon, "events": [{"type": "view", "course_id": c.id}, {"type": "view", "course_id": c.id},
+                                         {"type": "bogus", "course_id": c.id}, {"type": "view"}]}
+    assert client.post(f"{R}/track", json=body).status_code == 204
+    assert db.query(InterestEvent).filter(InterestEvent.anon_id == anon).count() == 1
+    assert client.post(f"{R}/track", json={"anon_id": "short"}).status_code == 422
+    client.post(f"{R}/track", json={"anon_id": anon, "events": [{"type": "click", "course_id": c.id}]}, headers=H(st))
+    assert db.query(InterestEvent).filter(InterestEvent.user_id == st.id).count() >= 1
+
+
+from collections import Counter
+PROF = {"events": 3, "categories": Counter(), "courses": Counter(), "terms": Counter({"python": 2.0})}
+
+
+def test_ai_failure_keeps_rule_based_order(client, make, db, monkeypatch):
+    from app.services import ai_providers
+    monkeypatch.setattr(ai_providers, "build_chain", lambda *a, **k: [object()])
+    monkeypatch.setattr(ai_providers, "complete_json", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down")))
+    cards = [{"id": i, "title": f"c{i}"} for i in range(4)]
+    out = recommender.ai_rerank(cards, db, PROF)
+    assert out == cards
+    monkeypatch.setattr(ai_providers, "complete_json", lambda *a, **k: ({"order": [3, 2, 1, 0]}, "x"))
+    assert [c["id"] for c in recommender.ai_rerank(cards, db, PROF)] == [3, 2, 1, 0]
+    monkeypatch.setattr(ai_providers, "complete_json", lambda *a, **k: ({"order": [99]}, "x"))
+    assert recommender.ai_rerank(cards, db, PROF) == cards
+
+
+def test_path_recommendations_respond(client, make, db):
+    assert client.get(f"{R}/paths", params={"anon_id": "anon_test_visitor_3"}).status_code == 200
+
+
+# ── Users admin & discounts ─────────────────────────────────────────────────
+def test_users_filter_stats_and_pause_toggle(client, make, db):
+    admin, t, c, s_ = make.user("admin"), make.user("tutor"), make.user("creator"), make.user("student")
+    r = client.get("/api/v1/users/", params={"role": "tutor"}, headers=H(admin)).json()
+    assert [u["id"] for u in r["items"]] == [t.id]
+    assert client.get("/api/v1/users/", params={"search": "%"}, headers=H(admin)).json()["total"] == 0   # wildcard is literal
+    st = client.get("/api/v1/users/stats/summary", headers=H(admin)).json()
+    assert st["roles"].get("student", 0) >= 1 and st["total"] >= 4
+    r1 = client.post(f"/api/v1/users/{s_.id}/toggle-active", headers=H(admin)).json()
+    assert r1["is_active"] is False and "paused" in r1["message"]
+    assert client.get("/api/v1/users/", params={"active": "false"}, headers=H(admin)).json()["total"] == 1
+    r2 = client.post(f"/api/v1/users/{s_.id}/toggle-active", headers=H(admin)).json()
+    assert r2["is_active"] is True
+    assert client.post(f"/api/v1/users/{admin.id}/toggle-active", headers=H(admin)).status_code == 400
+    assert client.get("/api/v1/users/", headers=H(s_)).status_code in (401, 403)
+
+
+def test_discount_can_be_edited(client, make, db):
+    cr, other = make.user("creator"), make.user("creator")
+    c1, c2 = make.course(cr), make.course(cr)
+    body = {"code": "SAVE10", "discount_type": "percentage", "value": 10, "course_ids": [c1.id]}
+    did = client.post("/api/v1/payments/discounts", json=body, headers=H(cr)).json()["data"]["id"]
+    body.update(value=25, course_ids=[c1.id, c2.id], code="SAVE25", description="Launch")
+    r = client.put(f"/api/v1/payments/discounts/{did}", json=body, headers=H(cr))
+    assert r.status_code == 200 and r.json()["data"]["applies_to"] == "selected"
+    lst = client.get("/api/v1/payments/discounts", params={"search": "save25"}, headers=H(cr)).json()["data"]["items"]
+    assert lst[0]["value"] == 25 and lst[0]["course_ids"] == sorted([c1.id, c2.id])
+    assert client.put(f"/api/v1/payments/discounts/{did}", json=body, headers=H(other)).status_code == 404
+    body["course_ids"] = [make.course(other).id]
+    assert client.put(f"/api/v1/payments/discounts/{did}", json=body, headers=H(cr)).status_code == 403
+
+
+def test_admin_edit_user_guards(client, make, db):
+    admin, st, _t = make.user("admin"), make.user("student"), make.user("tutor")
+    r = client.put(f"/api/v1/users/{st.id}/admin", json={"name": "New Name", "roles": ["student", "tutor"]}, headers=H(admin))
+    assert r.status_code == 200 and sorted(r.json()["roles"]) == ["student", "tutor"] and r.json()["name"] == "New Name"
+    assert client.put(f"/api/v1/users/{st.id}/admin", json={"roles": ["admin"]}, headers=H(admin)).status_code == 403
+    assert client.put(f"/api/v1/users/{admin.id}/admin", json={"is_active": False}, headers=H(admin)).status_code == 400
+    assert client.put(f"/api/v1/users/{admin.id}/admin", json={"roles": ["student"]}, headers=H(admin)).status_code == 400
+    assert client.put(f"/api/v1/users/{st.id}/admin", json={"roles": ["wizard"]}, headers=H(admin)).status_code == 400
+    assert client.get(f"/api/v1/users/{st.id}", headers=H(admin)).json()["id"] == st.id
+
+
+def test_admin_lists_accept_search_and_paging(client, make, db, sgw):
+    admin = make.user("admin")
+    c, r = _queued(client, make, db)
+    pid = r.json()["id"]
+    assert [p["id"] for p in client.get(f"{P}/admin/list", params={"search": c.email[:6]}, headers=H(admin)).json()] == [pid]
+    assert client.get(f"{P}/admin/list", params={"search": "nobody-here"}, headers=H(admin)).json() == []
+    assert client.get(f"{P}/admin/list", params={"page": 2}, headers=H(admin)).json() == []
+    assert client.get("/api/v1/admin/certificates", params={"search": "zzz", "page": 1, "per_page": 10}, headers=H(admin)).status_code == 200
+    flags = client.get(f"{P}/admin/list", headers=H(admin)).json()[0]
+    assert flags["account_frozen"] is False
+    client.post(f"{P}/admin/accounts/{c.id}/freeze", json={"frozen": True, "reason": "x"}, headers=H(admin))
+    assert client.get(f"{P}/admin/list", headers=H(admin)).json()[0]["account_frozen"] is True
+    client.post(f"{P}/admin/accounts/{c.id}/freeze", json={"frozen": False}, headers=H(admin))
+    assert client.get(f"{P}/admin/list", headers=H(admin)).json()[0]["account_frozen"] is False
