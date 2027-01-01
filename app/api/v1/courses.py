@@ -921,6 +921,7 @@ async def get_course(
         ).first()
         result["is_enrolled"] = enrollment is not None
         result["progress_pct"] = enrollment.progress_pct if enrollment else 0.0
+        result["learning_mode"] = (enrollment.learning_mode or "self_paced") if enrollment else None
 
         # completed_topic_ids from the user's already-loaded topic_progress relation
         if hasattr(current_user, "topic_progress") and current_user.topic_progress:
@@ -1043,6 +1044,7 @@ async def get_course(
     )
     result["is_enrolled"] = enrollment is not None
     result["progress_pct"] = enrollment.progress_pct if enrollment else 0.0
+    result["learning_mode"] = (enrollment.learning_mode or "self_paced") if enrollment else None
 
     completed_topic_ids: set[int] = set()
     if hasattr(current_user, "topic_progress") and current_user.topic_progress:

@@ -330,3 +330,122 @@ def test_admin_lists_accept_search_and_paging(client, make, db, sgw):
     assert client.get(f"{P}/admin/list", headers=H(admin)).json()[0]["account_frozen"] is True
     client.post(f"{P}/admin/accounts/{c.id}/freeze", json={"frozen": False}, headers=H(admin))
     assert client.get(f"{P}/admin/list", headers=H(admin)).json()[0]["account_frozen"] is False
+
+
+# ── Instructor-led enrolment tracking ───────────────────────────────────────
+from app.api.v1 import payments as pay_mod
+from app.models import Enrollment, LearningPath
+from app.models.payments import Payment, PathEnrollment, PaymentStatus
+
+
+def _paid(db, user, course=None, path=None, mode=False, upgrade=False):
+    meta = {"instructor_led": mode, "upgrade": upgrade}
+    p = Payment(tx_ref=f"T-{user.id}-{course.id if course else 0}-{path.id if path else 0}-{mode}{upgrade}", tx_status=PaymentStatus.pending,
+                amount=100, user_id=user.id, course_id=course.id if course else None, path_id=path.id if path else None, metadata_json=meta)
+    db.add(p); db.commit()
+    pay_mod._enroll_after_payment(user.id, p.course_id, p.path_id, db, payment_type="one_time", instructor_led=mode, upgraded=upgrade)
+    db.commit()
+
+
+def _path(db, owner, courses, fee=500, title="Path A"):
+    lp = LearningPath(title=title, slug=title.lower().replace(" ", "-"), owner_id=owner.id, instructor_led_fee=fee)
+    lp.courses = list(courses); db.add(lp); db.commit()
+    return lp
+
+
+def test_instructor_led_purchase_is_recorded_and_instructor_notified(client, make, db, jobs):
+    cr, st = make.user("creator"), make.user("student")
+    c = make.course(cr, instructor_led_fee=2000)
+    _paid(db, st, course=c, mode=True)
+    e = db.query(Enrollment).filter_by(user_id=st.id, course_id=c.id).one()
+    assert e.learning_mode == "instructor_led" and e.source == "paid" and e.instructor_led_since
+    titles = [n.title for n in db.query(Notification).filter(Notification.user_id == cr.id)]
+    assert "New instructor-led student" in titles
+    assert "Instructor-led support confirmed" in [n.title for n in db.query(Notification).filter(Notification.user_id == st.id)]
+
+
+def test_self_paced_purchase_does_not_notify_instructor_led(client, make, db, jobs):
+    cr, st = make.user("creator"), make.user("student")
+    c = make.course(cr, instructor_led_fee=2000)
+    _paid(db, st, course=c, mode=False)
+    assert db.query(Enrollment).filter_by(user_id=st.id).one().learning_mode == "self_paced"
+    assert "New instructor-led student" not in [n.title for n in db.query(Notification).filter(Notification.user_id == cr.id)]
+
+
+def test_path_instructor_led_covers_its_courses_and_their_instructors(client, make, db, jobs):
+    owner, other, st = make.user("creator"), make.user("creator"), make.user("student")
+    c1, c2 = make.course(owner), make.course(other)
+    lp = _path(db, owner, [c1, c2])
+    _paid(db, st, path=lp, mode=True)
+    pe = db.query(PathEnrollment).filter_by(user_id=st.id).one()
+    assert pe.learning_mode == "instructor_led" and pe.source == "paid"
+    kids = db.query(Enrollment).filter_by(user_id=st.id).all()
+    assert len(kids) == 2 and all(k.learning_mode == "instructor_led" and k.source == "path" for k in kids)
+    assert "New instructor-led student" in [n.title for n in db.query(Notification).filter(Notification.user_id == other.id)]
+
+
+def test_upgrade_later_flow(client, make, db, jobs, monkeypatch):
+    cr, st, other = make.user("creator"), make.user("student"), make.user("student")
+    c = make.course(cr, instructor_led_fee=1500)
+    plain = make.course(cr, instructor_led_fee=0)
+    async def fake_init(*a, **k):
+        return {"authorization_url": "https://pay.test/x", "access_code": "ac"}
+    monkeypatch.setattr(pay_mod, "_paystack_init", fake_init)
+    up = "/api/v1/payments/instructor-led/upgrade"
+    assert client.post(up, json={"course_id": c.id}, headers=H(st)).status_code == 404          # must enrol first
+    _paid(db, st, course=c, mode=False)
+    _paid(db, st, course=plain, mode=False)
+    assert client.post(up, json={"course_id": plain.id}, headers=H(st)).status_code == 400      # not offered
+    assert client.post(up, json={}, headers=H(st)).status_code == 422
+    r = client.post(up, json={"course_id": c.id}, headers=H(st))
+    assert r.status_code == 200 and r.json()["data"]["amount"] == 1500
+    pay = db.query(Payment).filter(Payment.user_id == st.id, Payment.course_id == c.id).order_by(Payment.id.desc()).first()
+    assert pay.metadata_json["upgrade"] is True and pay.creator_amount is not None
+    pay_mod._enroll_after_payment(st.id, c.id, None, db, instructor_led=True, upgraded=True); db.commit()   # what verify/webhook do
+    assert db.query(Enrollment).filter_by(user_id=st.id, course_id=c.id).one().learning_mode == "instructor_led"
+    assert client.post(up, json={"course_id": c.id}, headers=H(st)).status_code == 409
+    assert any("upgraded" in n.body for n in db.query(Notification).filter(Notification.user_id == cr.id))
+
+
+def test_creator_and_admin_enrollment_tracking_filters_and_pagination(client, make, db, jobs):
+    cr, cr2, admin = make.user("creator"), make.user("creator"), make.user("admin")
+    c1, c2, theirs = make.course(cr, instructor_led_fee=100), make.course(cr, instructor_led_fee=100), make.course(cr2)
+    studs = [make.user("student") for _ in range(5)]
+    for i, s_ in enumerate(studs):
+        _paid(db, s_, course=c1, mode=(i < 2))
+    _paid(db, studs[0], course=c2, mode=False)
+    _paid(db, studs[0], course=theirs, mode=True)
+    base = "/api/v1/creator/enrollments/courses"
+    r = client.get(base, headers=H(cr)).json()
+    assert r["total"] == 6 and r["summary"] == {"total": 6, "instructor_led": 2, "self_paced": 4}      # theirs excluded
+    assert client.get(base, params={"learning_mode": "instructor_led"}, headers=H(cr)).json()["total"] == 2
+    assert client.get(base, params={"course_id": c2.id}, headers=H(cr)).json()["total"] == 1
+    assert client.get(base, params={"source": "paid", "per_page": 4, "page": 2}, headers=H(cr)).json()["items"].__len__() == 2
+    assert client.get(base, params={"search": studs[3].email[:8]}, headers=H(cr)).json()["total"] >= 1
+    assert client.get(base, params={"learning_mode": "bogus"}, headers=H(cr)).status_code == 422
+    assert client.get(base, headers=H(studs[0])).status_code in (401, 403)
+    opts = client.get("/api/v1/creator/enrollments/options", headers=H(cr)).json()
+    assert {x["id"] for x in opts["courses"]} == {c1.id, c2.id}
+    a = client.get("/api/v1/admin/enrollments/courses", params={"learning_mode": "instructor_led"}, headers=H(admin)).json()
+    assert a["total"] == 3 and a["items"][0]["learning_mode"] == "instructor_led"
+    u = client.get("/api/v1/admin/enrollments/courses", params={"user_id": studs[0].id}, headers=H(admin)).json()
+    assert u["total"] == 3
+    assert client.get("/api/v1/admin/enrollments/paths", params={"source": "paid"}, headers=H(admin)).status_code == 200
+
+
+def test_free_enrolment_source_and_my_courses_expose_mode(client, make, db, jobs):
+    cr, st = make.user("creator"), make.user("student")
+    c = make.course(cr, fee=0, instructor_led_fee=300)
+    client.post("/api/v1/enrollments/enroll", json={"course_id": c.id}, headers=H(st))
+    assert db.query(Enrollment).filter_by(user_id=st.id).one().source == "free"
+    mine = client.get("/api/v1/enrollments/my-courses", headers=H(st)).json()
+    assert mine[0]["learning_mode"] == "self_paced" and mine[0]["course"]["instructor_led_fee"] == 300
+
+
+def test_admin_enrollment_options_and_detail_learning_mode(client, make, db):
+    admin = make.user("admin"); creator = make.user("creator"); stu = make.user("student")
+    course = make.course(creator, fee=0, status="published")
+    make.enroll(stu, course)
+    r = client.get("/api/v1/admin/enrollments/options", headers=H(admin))
+    assert r.status_code == 200 and any(c["id"] == course.id for c in r.json()["courses"])
+    assert client.get("/api/v1/admin/enrollments/options", headers=H(stu)).status_code == 403

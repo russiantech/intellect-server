@@ -282,6 +282,52 @@ async def creator_students(
     ]
 
 
+@router.get("/enrollments/courses")
+async def creator_course_enrollments(
+    course_id: Optional[int] = None,
+    status: Optional[str] = None,
+    learning_mode: Optional[str] = Query(None, pattern="^(self_paced|instructor_led)$"),
+    source: Optional[str] = Query(None, pattern="^(free|paid|admin|path)$"),
+    search: Optional[str] = Query(None, max_length=100),
+    page: int = Query(1, ge=1),
+    per_page: int = Query(20, ge=1, le=100),
+    user: User = Depends(require_creator_or_admin),
+    db: Session = Depends(get_db),
+):
+    """Enrolments on the caller's own courses, with how each learner enrolled and whether they are instructor-led."""
+    from app.services.enrollment_tracker import list_course_enrollments
+    return list_course_enrollments(db, creator_id=user.id, course_id=course_id, status=status, learning_mode=learning_mode,
+                                   source=source, search=search, page=page, per_page=per_page)
+
+
+@router.get("/enrollments/paths")
+async def creator_path_enrollments(
+    path_id: Optional[int] = None,
+    status: Optional[str] = None,
+    learning_mode: Optional[str] = Query(None, pattern="^(self_paced|instructor_led)$"),
+    source: Optional[str] = Query(None, pattern="^(free|paid|admin|path)$"),
+    search: Optional[str] = Query(None, max_length=100),
+    page: int = Query(1, ge=1),
+    per_page: int = Query(20, ge=1, le=100),
+    user: User = Depends(require_creator_or_admin),
+    db: Session = Depends(get_db),
+):
+    """Enrolments on the caller's own learning paths."""
+    from app.services.enrollment_tracker import list_path_enrollments
+    return list_path_enrollments(db, creator_id=user.id, path_id=path_id, status=status, learning_mode=learning_mode,
+                                 source=source, search=search, page=page, per_page=per_page)
+
+
+@router.get("/enrollments/options")
+async def creator_enrollment_filters(user: User = Depends(require_creator_or_admin), db: Session = Depends(get_db)):
+    """Course and path pickers for the filters (id + title only)."""
+    from app.models import LearningPath
+    return {
+        "courses": [{"id": i, "title": t} for i, t in db.query(Course.id, Course.title).filter(Course.creator_id == user.id).order_by(Course.title).limit(500)],
+        "paths": [{"id": i, "title": t} for i, t in db.query(LearningPath.id, LearningPath.title).filter(LearningPath.owner_id == user.id).order_by(LearningPath.title).limit(500)],
+    }
+
+
 @router.get("/earnings")
 @user_cached("earnings")
 async def creator_earnings(

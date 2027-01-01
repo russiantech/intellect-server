@@ -5,6 +5,9 @@ from app.services import ai_providers as ap
 from app.services import ai_grading as g
 
 
+_real_build = ap.build_chain          # the autouse fixture below replaces ap.build_chain
+
+
 class RateLimitError(Exception):
     status_code = 429
 
@@ -75,3 +78,71 @@ def test_grade_single_answer_total_failure_is_safe(monkeypatch):
 def test_grade_single_answer_clamps(monkeypatch):
     script(monkeypatch, {"anthropic:big": json.dumps({"score": 99, "feedback": "ok"}), "anthropic:haiku": "", "openai:mini": ""})
     assert g.grade_single_answer("Q", "A", 5)["score"] == 5
+
+
+# ── Round 11: provider interleaving, account-level cool-down, independent use ──
+class QuotaError(Exception):
+    status_code = 429
+
+
+def _env(monkeypatch, **kw):
+    for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY",
+              "AI_MODEL_CHAIN", "AI_MODELS_OPENAI", "AI_PROVIDER_ORDER", "AI_OPENAI_COMPAT", "MYHOST_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in kw.items():
+        monkeypatch.setenv(k, v)
+
+
+class _Cfg:
+    class ai_config:
+        openai_api_key = anthropic_api_key = google_api_key = model_chain = None
+        default_model = "claude-x"
+
+
+def test_chain_interleaves_providers_and_adds_extra_models(monkeypatch):
+    _env(monkeypatch, OPENAI_API_KEY="o", GOOGLE_API_KEY="g", GROQ_API_KEY="q", ANTHROPIC_API_KEY="a")
+    ids = [c.id for c in _real_build(cfg=_Cfg)]
+    assert ids[:4] == ["anthropic:claude-x", "openai:gpt-4o-mini", "google:gemini-2.0-flash", "groq:llama-3.3-70b-versatile"]
+    assert "openai:gpt-4.1-mini" in ids and "google:gemini-2.5-flash" in ids
+    assert ids.index("anthropic:claude-haiku-4-5-20251001") < ids.index("openai:gpt-4.1-mini")   # 2nd tier after every provider's 1st
+
+
+def test_only_one_provider_configured_still_tries_its_models(monkeypatch):
+    _env(monkeypatch, OPENAI_API_KEY="o")
+    assert [c.id for c in _real_build(cfg=_Cfg)] == ["openai:gpt-4o-mini", "openai:gpt-4.1-mini", "openai:gpt-4o"]
+
+
+def test_env_overrides_and_custom_openai_compatible_host(monkeypatch):
+    _env(monkeypatch, OPENAI_API_KEY="o", AI_MODELS_OPENAI="m1", MYHOST_KEY="k",
+         AI_OPENAI_COMPAT="myhost|https://llm.example.com/v1|MYHOST_KEY|alpha,beta", AI_PROVIDER_ORDER="myhost,openai")
+    chain = _real_build(cfg=_Cfg)
+    assert [c.id for c in chain] == ["myhost:alpha", "openai:m1", "myhost:beta"]
+    assert chain[0].base_url == "https://llm.example.com/v1"
+
+
+def test_only_filter_selects_provider_or_exact_model(monkeypatch):
+    _env(monkeypatch, OPENAI_API_KEY="o", GOOGLE_API_KEY="g")
+    assert {c.provider for c in _real_build(cfg=_Cfg, only=["google"])} == {"google"}
+    assert [c.id for c in _real_build(cfg=_Cfg, only=["openai:gpt-4o"])] == ["openai:gpt-4o"]
+
+
+def test_out_of_credit_provider_is_skipped_for_all_its_models(monkeypatch):
+    cands = [ap.Candidate("openai", "a", "k"), ap.Candidate("openai", "b", "k"), ap.Candidate("google", "g", "k")]
+    monkeypatch.setattr(ap, "build_chain", lambda api_key=None, prefer_model=None, cfg=None: list(cands))
+    ap._cooldown.clear(); ap._provider_cooldown.clear()
+    calls = script(monkeypatch, {"openai:a": QuotaError("You have no credits remaining"), "openai:b": "x", "google:g": "gemini answer"})
+    assert ap.complete_text("hi") == ("gemini answer", "google:g")
+    assert calls == ["openai:a", "google:g"]                 # openai:b was never attempted
+    calls.clear()
+    assert ap.complete_text("again")[1] == "google:g" and calls == ["google:g"]
+    ap._provider_cooldown.clear()
+
+
+def test_run_only_restricts_and_reports_missing_provider(monkeypatch):
+    cands = [ap.Candidate("openai", "a", "k"), ap.Candidate("google", "g", "k")]
+    monkeypatch.setattr(ap, "build_chain", lambda api_key=None, prefer_model=None, cfg=None: list(cands))
+    ap._cooldown.clear(); ap._provider_cooldown.clear()
+    calls = script(monkeypatch, {"openai:a": "o", "google:g": "g"})
+    assert ap.complete_text("x", only=["google"])[1] == "google:g" and calls == ["google:g"]
+    with pytest.raises(ap.AIUnavailable):
+        ap.complete_text("x", only=["anthropic"])

@@ -948,7 +948,7 @@ async def admin_enroll_user(
     if existing:
         return SuccessResponse(message="User already enrolled")
 
-    db.add(Enrollment(user_id=user_id, course_id=course_id, admin_assigned=True))
+    db.add(Enrollment(user_id=user_id, course_id=course_id, admin_assigned=True, source="admin"))
     db.commit()
 
     # Enrollment affects course detail cache (enrolled_count)
@@ -1008,149 +1008,49 @@ async def admin_list_certificates(
 # ADMIN ENROLLMENT MANAGEMENT — Course & Path
 # ═══════════════════════════════════════════════════════════════════════════════
 
+@router.get("/enrollments/options", dependencies=[Depends(require_admin)])
+async def enrollment_filter_options(db: Session = Depends(get_db)):
+    """Course and path pickers for the enrollment filters (id + title only)."""
+    return {
+        "courses": [{"id": i, "title": t} for i, t in db.query(Course.id, Course.title).order_by(Course.title).limit(1000)],
+        "paths": [{"id": i, "title": t} for i, t in db.query(LearningPath.id, LearningPath.title).order_by(LearningPath.title).limit(1000)],
+    }
+
+
 @router.get("/enrollments/courses", dependencies=[Depends(require_admin)])
 async def list_course_enrollments(
     course_id: Optional[int] = None,
     user_id: Optional[int] = None,
     status: Optional[str] = None,
+    learning_mode: Optional[str] = Query(None, pattern="^(self_paced|instructor_led)$"),
+    source: Optional[str] = Query(None, pattern="^(free|paid|admin|path)$"),
+    search: Optional[str] = Query(None, max_length=100),
     page: int = Query(1, ge=1),
     per_page: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
 ):
-    """
-    List all course enrollments with filtering.
-    NOT cached — admin data must be live.
-    Query optimized: users fetched in bulk instead of per-enrollment N+1.
-    """
-    q = db.query(Enrollment).options(
-        joinedload(Enrollment.course).joinedload(Course.creator),
-    )
-
-    if course_id:
-        q = q.filter(Enrollment.course_id == course_id)
-    if user_id:
-        q = q.filter(Enrollment.user_id == user_id)
-    if status:
-        q = q.filter(Enrollment.status == status)
-
-    total = q.count()
-    enrollments = (
-        q.order_by(Enrollment.created_at.desc())
-        .offset((page - 1) * per_page)
-        .limit(per_page)
-        .all()
-    )
-
-    # OPTIMIZATION: bulk-fetch all users in one query instead of N+1
-    user_ids = list({e.user_id for e in enrollments})
-    users_map = {}
-    if user_ids:
-        users = db.query(User).filter(User.id.in_(user_ids)).all()
-        users_map = {u.id: u for u in users}
-
-    return {
-        "items": [
-            {
-                "id": e.id,
-                "user": {
-                    "id": e.user_id,
-                    "name": _safe_get(users_map.get(e.user_id), "name"),
-                    "email": _safe_get(users_map.get(e.user_id), "email"),
-                    "username": _safe_get(users_map.get(e.user_id), "username"),
-                    "image": _avatar_url(_safe_get(users_map.get(e.user_id), "image")),
-                } if users_map.get(e.user_id) else {"id": e.user_id},
-                "course": {
-                    "id": e.course.id,
-                    "title": e.course.title,
-                    "slug": e.course.slug,
-                    "thumbnail": _absolute_url(e.course.thumbnail, "courses/thumbnails"),
-                    "creator_name": e.course.creator.name if e.course.creator else None,
-                } if e.course else None,
-                "status": e.status.value if hasattr(e.status, 'value') else str(e.status),
-                "progress_pct": e.progress_pct,
-                "completed_topics": e.completed_topics,
-                "admin_assigned": getattr(e, "admin_assigned", False),
-                "created_at": e.created_at,
-                "completed_at": e.completed_at,
-                "topics_accessed_this_week": getattr(e, "topics_accessed_this_week", 0),
-                "topics_accessed_this_month": getattr(e, "topics_accessed_this_month", 0),
-            }
-            for e in enrollments
-        ],
-        "total": total,
-        "page": page,
-        "per_page": per_page,
-        "pages": (total + per_page - 1) // per_page,
-    }
+    """All course enrolments with filters (course, user, status, mode, source, search). Live, never cached."""
+    from app.services.enrollment_tracker import list_course_enrollments as _list
+    return _list(db, course_id=course_id, user_id=user_id, status=status, learning_mode=learning_mode,
+                 source=source, search=search, page=page, per_page=per_page)
 
 
 @router.get("/enrollments/paths", dependencies=[Depends(require_admin)])
 async def list_path_enrollments(
     path_id: Optional[int] = None,
     user_id: Optional[int] = None,
+    status: Optional[str] = None,
+    learning_mode: Optional[str] = Query(None, pattern="^(self_paced|instructor_led)$"),
+    source: Optional[str] = Query(None, pattern="^(free|paid|admin|path)$"),
+    search: Optional[str] = Query(None, max_length=100),
     page: int = Query(1, ge=1),
     per_page: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
 ):
-    """
-    List all learning path enrollments with filtering.
-    NOT cached — admin data must be live.
-    Query optimized: users fetched in bulk (PathEnrollment has no .user relation).
-    """
-    q = db.query(PathEnrollment).options(
-        joinedload(PathEnrollment.path),
-    )
-
-    if path_id:
-        q = q.filter(PathEnrollment.path_id == path_id)
-    if user_id:
-        q = q.filter(PathEnrollment.user_id == user_id)
-
-    total = q.count()
-    enrollments = (
-        q.order_by(PathEnrollment.created_at.desc())
-        .offset((page - 1) * per_page)
-        .limit(per_page)
-        .all()
-    )
-
-    # OPTIMIZATION: bulk-fetch users manually since PathEnrollment has no .user relation
-    user_ids = list({pe.user_id for pe in enrollments})
-    users_map = {}
-    if user_ids:
-        users = db.query(User).filter(User.id.in_(user_ids)).all()
-        users_map = {u.id: u for u in users}
-
-    return {
-        "items": [
-            {
-                "id": pe.id,
-                "user": {
-                    "id": pe.user_id,
-                    "name": _safe_get(users_map.get(pe.user_id), "name"),
-                    "email": _safe_get(users_map.get(pe.user_id), "email"),
-                    "username": _safe_get(users_map.get(pe.user_id), "username"),
-                    "image": _avatar_url(_safe_get(users_map.get(pe.user_id), "image")),
-                } if users_map.get(pe.user_id) else {"id": pe.user_id},
-                "path": {
-                    "id": pe.path.id,
-                    "title": pe.path.title,
-                    "slug": pe.path.slug,
-                    "thumbnail": pe.path.thumbnail,
-                    "courses_count": len(pe.path.courses) if getattr(pe.path, "courses", None) else 0,
-                } if pe.path else None,
-                "status": pe.status.value if hasattr(pe.status, 'value') else str(pe.status),
-                "progress_pct": pe.progress_pct,
-                "created_at": pe.created_at,
-                "completed_at": pe.completed_at,
-            }
-            for pe in enrollments
-        ],
-        "total": total,
-        "page": page,
-        "per_page": per_page,
-        "pages": (total + per_page - 1) // per_page,
-    }
+    """All learning-path enrolments with the same filters. Live, never cached."""
+    from app.services.enrollment_tracker import list_path_enrollments as _list
+    return _list(db, path_id=path_id, user_id=user_id, status=status, learning_mode=learning_mode,
+                 source=source, search=search, page=page, per_page=per_page)
 
 
 # ─── DE-ENROLLMENT ───────────────────────────────────────────────────────────

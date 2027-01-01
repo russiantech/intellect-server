@@ -133,7 +133,7 @@ async def enroll_in_course(
     if not _check_access(user, course, db):
         raise HTTPException(status_code=402, detail="Payment required to enroll")
 
-    enrollment = Enrollment(user_id=user.id, course_id=course.id)
+    enrollment = Enrollment(user_id=user.id, course_id=course.id, source="free")
     db.add(enrollment)
     db.flush()
     from app.api.v1.payments import _notify_new_enrollment
@@ -175,7 +175,7 @@ async def enroll_in_path(
     if existing:
         return {"message": "Already enrolled in this path", "path_enrollment_id": existing.id}
 
-    path_enrollment = PathEnrollment(user_id=user.id, path_id=path_id)
+    path_enrollment = PathEnrollment(user_id=user.id, path_id=path_id, source="free")
     db.add(path_enrollment)
     db.flush()
 
@@ -186,7 +186,7 @@ async def enroll_in_path(
         if not existing_ce:
             db.add(Enrollment(
                 user_id=user.id, course_id=course.id,
-                path_enrollment_id=path_enrollment.id,
+                path_enrollment_id=path_enrollment.id, source="path",
             ))
 
     db.commit()
@@ -223,12 +223,14 @@ async def my_enrollments(
             "progress_pct": e.progress_pct,
             "completed_topics": e.completed_topics,
             "completed_at": e.completed_at,
+            "learning_mode": e.learning_mode,
             "topics_accessed_this_week": e.topics_accessed_this_week,
             "topics_accessed_this_month": e.topics_accessed_this_month,
             "course": {
                 "id": e.course.id, "title": e.course.title, "slug": e.course.slug,
                 "thumbnail": e.course.thumbnail, "level": e.course.level,
                 "lessons_count": len(e.course.lessons),
+                "instructor_led_fee": e.course.instructor_led_fee,
                 "throttle_enabled": e.course.throttle_enabled,
                 "weekly_topic_limit": e.course.weekly_topic_limit,
                 "monthly_topic_limit": e.course.monthly_topic_limit,
@@ -264,10 +266,12 @@ async def my_path_enrollments(
             "status": pe.status,
             "progress_pct": pe.progress_pct,
             "completed_at": pe.completed_at,
+            "learning_mode": pe.learning_mode,
             "path": {
                 "id": pe.path.id, "title": pe.path.title, "slug": pe.path.slug,
                 "thumbnail": pe.path.thumbnail,
                 "courses_count": len(pe.path.courses),
+                "instructor_led_fee": pe.path.instructor_led_fee,
             } if pe.path else None,
         }
         for pe in path_enrollments

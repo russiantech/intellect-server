@@ -335,6 +335,7 @@ def _serialize_path(
         d["is_enrolled"] = enrollment is not None
         d["progress_pct"] = enrollment.progress_pct if enrollment else 0
         d["enrollment_id"] = enrollment.id if enrollment else None
+        d["learning_mode"] = (getattr(enrollment, "learning_mode", None) or "self_paced") if enrollment else None
     else:
         d["is_enrolled"] = False
         d["progress_pct"] = 0

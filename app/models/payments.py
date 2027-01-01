@@ -69,6 +69,11 @@ class Enrollment(Base, TimestampMixin):
     progress_pct: Mapped[float] = mapped_column(Float, default=0.0)
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     admin_assigned: Mapped[bool] = mapped_column(Boolean, default=False)
+    # How the learner takes this: on their own, or with the instructor (adds the instructor-led fee).
+    learning_mode: Mapped[str] = mapped_column(String(20), default="self_paced", server_default="self_paced", nullable=False)
+    instructor_led_since: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # How the enrolment came about: free | paid | admin | path
+    source: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
     # Throttle tracking: topics accessed this week/month
     topics_accessed_this_week: Mapped[int] = mapped_column(Integer, default=0)
     topics_accessed_this_month: Mapped[int] = mapped_column(Integer, default=0)
@@ -91,6 +96,11 @@ class PathEnrollment(Base, TimestampMixin):
     status: Mapped[str] = mapped_column(SAEnum(EnrollmentStatus), default=EnrollmentStatus.active)
     progress_pct: Mapped[float] = mapped_column(Float, default=0.0)
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # How the learner takes this: on their own, or with the instructor (adds the instructor-led fee).
+    learning_mode: Mapped[str] = mapped_column(String(20), default="self_paced", server_default="self_paced", nullable=False)
+    instructor_led_since: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # How the enrolment came about: free | paid | admin | path
+    source: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
     # user: Mapped["User"] = relationship("User", back_populates="path")
     path: Mapped["LearningPath"] = relationship("LearningPath", back_populates="path_enrollments")
     course_enrollments: Mapped[List["Enrollment"]] = relationship("Enrollment", back_populates="path_enrollment")
