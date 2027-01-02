@@ -449,3 +449,36 @@ def test_admin_enrollment_options_and_detail_learning_mode(client, make, db):
     r = client.get("/api/v1/admin/enrollments/options", headers=H(admin))
     assert r.status_code == 200 and any(c["id"] == course.id for c in r.json()["courses"])
     assert client.get("/api/v1/admin/enrollments/options", headers=H(stu)).status_code == 403
+
+
+def test_earnings_show_purchase_type_and_admin_payments_filter(client, make, db):
+    from app.models import Payment
+    from app.models.payments import PaymentStatus
+    creator = make.user("creator"); admin = make.user("admin")
+    course = make.course(creator, fee=1000, status="published"); course.instructor_led_fee = 500; db.commit()
+    def pay(uid, meta, amount, ref):
+        p = Payment(user_id=uid, course_id=course.id, amount=amount, creator_amount=amount * .9, platform_amount=amount * .1,
+                    tx_status=PaymentStatus.successful, tx_ref=ref, payment_type="one_time", metadata_json=meta)
+        db.add(p); return p
+    a, b, c, d = (make.user("student") for _ in range(4))
+    pay(a.id, {"instructor_led": False, "instructor_led_amount": 0}, 1000, "T1")
+    pay(b.id, {"instructor_led": True, "instructor_led_amount": 500}, 1500, "T2")
+    pay(c.id, {"instructor_led": True, "instructor_led_amount": 500, "upgrade": True}, 500, "T3")
+    pay(d.id, None, 1500, "T4")
+    db.commit()
+    r = client.get("/api/v1/creator/earnings", headers=H(creator)).json()
+    kinds = {p["purchase_type"] for p in r["payments"]}
+    assert kinds == {"enrolment_self_paced", "enrolment_instructor_led", "instructor_led_upgrade", "unrecorded"}
+    assert r["count"] == 4 and r["summary"]["instructor_led_upgrade"]["count"] == 1
+    f = client.get("/api/v1/creator/earnings?purchase_type=instructor_led_upgrade&per_page=1", headers=H(creator)).json()
+    assert f["count"] == 1 and f["payments"][0]["instructor_led_amount"] == 500 and f["total"] == r["total"]
+    ad = client.get("/api/v1/payouts/admin/payments?purchase_type=enrolment_instructor_led", headers=H(admin)).json()
+    assert len(ad) == 1 and ad[0]["purchase_label"].startswith("Enrolment + instructor")
+    # unrecorded legacy sale whose amount proves instructor-led gets repaired only on apply
+    make.enroll(d, course)
+    dry = client.post("/api/v1/admin/enrollments/infer-instructor-led", headers=H(admin)).json()
+    assert dry["count"] == 1 and dry["applied"] is False
+    assert client.post("/api/v1/admin/enrollments/infer-instructor-led?apply=true", headers=H(admin)).json()["applied"] is True
+    again = client.post("/api/v1/admin/enrollments/infer-instructor-led", headers=H(admin)).json()
+    assert again["count"] == 0
+    assert client.post("/api/v1/admin/enrollments/infer-instructor-led", headers=H(a)).status_code == 403

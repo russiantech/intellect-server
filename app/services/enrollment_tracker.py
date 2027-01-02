@@ -14,6 +14,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, joinedload
 
 from app.models import Course, Enrollment, LearningPath, PathEnrollment, User
+from app.models.payments import Payment, PaymentStatus
 from app.services.notify import notify
 
 MODES = ("self_paced", "instructor_led")
@@ -159,3 +160,60 @@ def list_path_enrollments(db: Session, *, creator_id: Optional[int] = None, path
         } for pe in rows],
         "total": total, "page": page, "per_page": per_page, "pages": (total + per_page - 1) // per_page, "summary": summary,
     }
+
+
+# ── What a payment bought ────────────────────────────────────────────────────
+PURCHASE_LABELS = {
+    "enrolment_self_paced": "Enrolment · self-paced",
+    "enrolment_instructor_led": "Enrolment + instructor-led",
+    "instructor_led_upgrade": "Instructor-led added later",
+    "unrecorded": "Enrolment (mode not recorded)",
+}
+
+
+def payment_purchase(p) -> dict:
+    """Classify one payment from the facts stored with it. Payments made before the mode was stored are
+    reported as 'unrecorded' rather than guessed."""
+    meta = p.metadata_json or {}
+    if not isinstance(meta, dict) or "instructor_led" not in meta:
+        return {"purchase_type": "unrecorded", "purchase_label": PURCHASE_LABELS["unrecorded"],
+                "instructor_led": None, "instructor_led_amount": None}
+    led = bool(meta.get("instructor_led"))
+    amt = float(meta.get("instructor_led_amount") or 0)
+    kind = "instructor_led_upgrade" if (led and meta.get("upgrade")) else "enrolment_instructor_led" if led else "enrolment_self_paced"
+    return {"purchase_type": kind, "purchase_label": PURCHASE_LABELS[kind], "instructor_led": led,
+            "instructor_led_amount": amt if led else 0.0}
+
+
+def infer_instructor_led_from_payments(db: Session, apply: bool = False) -> dict:
+    """Best-effort repair for enrolments bought before the mode was stored.
+
+    Only uses hard evidence: a successful one-time payment without stored mode whose amount is at least the
+    item's fee plus its instructor-led fee (a self-paced sale can never reach that). Dry-run by default."""
+    found = []
+    pays = (db.query(Payment).filter(Payment.tx_status == PaymentStatus.successful)
+            .filter(Payment.payment_type == "one_time").all())
+    for p in pays:
+        meta = p.metadata_json if isinstance(p.metadata_json, dict) else {}
+        if "instructor_led" in meta:
+            continue
+        item = p.course if p.course_id else p.path
+        ilt = float(getattr(item, "instructor_led_fee", 0) or 0) if item else 0
+        fee = float(getattr(item, "fee", 0) or 0) if item else 0
+        if ilt <= 0 or float(p.amount or 0) < fee + ilt:
+            continue
+        row = (db.query(Enrollment).filter(Enrollment.user_id == p.user_id, Enrollment.course_id == p.course_id).first()
+               if p.course_id else
+               db.query(PathEnrollment).filter(PathEnrollment.user_id == p.user_id, PathEnrollment.path_id == p.path_id).first())
+        if row is None or row.learning_mode == "instructor_led":
+            continue
+        found.append({"payment_id": p.id, "user_id": p.user_id, "course_id": p.course_id, "path_id": p.path_id,
+                      "amount": float(p.amount or 0), "expected_minimum": fee + ilt})
+        if apply:
+            mark_instructor_led(db, row)
+            row.instructor_led_since = p.created_at
+            meta = dict(meta); meta.update({"instructor_led": True, "instructor_led_amount": ilt, "inferred": True})
+            p.metadata_json = meta
+    if apply:
+        db.commit()
+    return {"applied": apply, "count": len(found), "items": found}

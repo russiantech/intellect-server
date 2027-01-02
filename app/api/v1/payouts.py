@@ -399,17 +399,23 @@ def _item_title(p: Payment) -> str:
 @router.get("/admin/payments")
 async def admin_payments(
     status: str = Query("successful"), page: int = Query(1, ge=1),
+    purchase_type: Optional[str] = Query(None, description="enrolment_self_paced | enrolment_instructor_led | instructor_led_upgrade | unrecorded"),
     admin: User = Depends(require_admin), db: Session = Depends(get_db),
 ):
+    from app.services.enrollment_tracker import payment_purchase
     cfg = svc.settings(db)
     now = datetime.now(timezone.utc)
     try:
         st = PaymentStatus(status)
     except ValueError:
         raise HTTPException(422, "Invalid status")
-    rows = db.query(Payment, User).join(User, User.id == Payment.user_id).filter(
+    base = db.query(Payment, User).join(User, User.id == Payment.user_id).filter(
         Payment.tx_status == st, Payment.creator_amount.isnot(None),
-    ).order_by(Payment.id.desc()).offset((page - 1) * 50).limit(50).all()
+    ).order_by(Payment.id.desc())
+    if purchase_type:       # the mode lives in JSON metadata, so filter after loading (capped) and then page
+        rows = [r for r in base.limit(3000).all() if payment_purchase(r[0])["purchase_type"] == purchase_type][(page - 1) * 50: page * 50]
+    else:
+        rows = base.offset((page - 1) * 50).limit(50).all()
     out = []
     for p, u in rows:
         until = svc._aware(p.created_at) + timedelta(days=svc.refund_days(p, cfg))
@@ -417,7 +423,8 @@ async def admin_payments(
                     if hasattr(p.tx_status, "value") else p.tx_status, "item": _item_title(p),
                     "buyer": {"id": u.id, "name": u.name, "username": u.username},
                     "created_at": p.created_at.isoformat() if p.created_at else None,
-                    "refundable_until": until.isoformat(), "within_window": now <= until})
+                    "refundable_until": until.isoformat(), "within_window": now <= until,
+                    **payment_purchase(p)})
     return out
 
 

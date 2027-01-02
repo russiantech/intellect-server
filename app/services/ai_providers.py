@@ -85,6 +85,16 @@ _provider_cooldown: dict = {}
 _last_error: dict = {}
 
 
+def _env(*names: str) -> str:
+    """First non-empty environment value among `names`; every name is also tried with the project's APP_ prefix."""
+    for n in names:
+        for key in (n, f"APP_{n}"):
+            v = (os.environ.get(key) or "").strip()
+            if v and v != "None":
+                return v
+    return ""
+
+
 def _parse_compat_env() -> Dict[str, Tuple[str, str, List[str]]]:
     """AI_OPENAI_COMPAT="name|base_url|KEY_ENV|m1,m2;name2|..." -> {name: (base_url, key_env, models)}"""
     out = {}
@@ -101,14 +111,14 @@ def _keys(cfg=None) -> dict:
         cfg = get_app_config()
     ai = cfg.ai_config
     keys = {
-        "anthropic": getattr(ai, "anthropic_api_key", None) or os.environ.get("ANTHROPIC_API_KEY", ""),
-        "openai": getattr(ai, "openai_api_key", None) or os.environ.get("OPENAI_API_KEY", ""),
-        "google": getattr(ai, "google_api_key", None) or os.environ.get("GOOGLE_API_KEY", "") or os.environ.get("GEMINI_API_KEY", ""),
+        "anthropic": getattr(ai, "anthropic_api_key", None) or _env("ANTHROPIC_API_KEY", "CLAUDE_API_KEY"),
+        "openai": getattr(ai, "openai_api_key", None) or _env("OPENAI_API_KEY"),
+        "google": getattr(ai, "google_api_key", None) or _env("GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_AI_API_KEY"),
     }
     for name, (_, env) in COMPAT.items():
-        keys[name] = os.environ.get(env, "")
+        keys[name] = _env(env)
     for name, (_, env, _m) in _parse_compat_env().items():
-        keys[name] = os.environ.get(env, "")
+        keys[name] = _env(env)
     return keys
 
 
@@ -270,7 +280,10 @@ def run_chain(system: str, prompt: str, max_tokens: int = 1024,
             _last_error[c.id] = f"{type(exc).__name__}: {str(exc)[:160]}"
             errors.append(f"{c.id} -> {_last_error[c.id]}")
             logger.warning("AI model %s failed: %s", c.id, _last_error[c.id])
-    raise AIUnavailable("All AI models failed: " + "; ".join(errors))
+    skipped = missing_providers()
+    hint = (" | Not attempted (no API key set): " + ", ".join(skipped)
+            + ". Add their keys to .env (see .env.example) to enable fallback.") if skipped and not only else ""
+    raise AIUnavailable("All AI models failed: " + "; ".join(errors) + hint)
 
 
 def strip_fences(text: str) -> str:
@@ -339,3 +352,13 @@ def status() -> List[dict]:
 
 def providers_configured() -> List[str]:
     return sorted({c.provider for c in build_chain()})
+
+
+def missing_providers() -> List[str]:
+    """Known providers that have no API key and therefore cannot be used as a fallback."""
+    have = {c.provider for c in build_chain()}
+    try:
+        names = list(PROVIDER_ORDER) + [n for n in _parse_compat_env() if n not in PROVIDER_ORDER]
+    except Exception:  # noqa: BLE001
+        names = list(PROVIDER_ORDER)
+    return [n for n in names if n not in have]

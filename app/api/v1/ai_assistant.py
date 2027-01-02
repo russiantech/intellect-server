@@ -198,5 +198,5 @@ async def ai_models_status(user: User = Depends(get_current_user)):
     """Admin: the fallback chain, which models are healthy/cooling down and the last error (no secrets)."""
     if not user.is_admin():
         raise HTTPException(status_code=403, detail="Admins only")
-    from app.services.ai_providers import status
-    return {"models": status()}
+    from app.services.ai_providers import status, missing_providers, providers_configured
+    return {"models": status(), "providers_configured": providers_configured(), "providers_missing_key": missing_providers()}

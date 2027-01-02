@@ -146,3 +146,14 @@ def test_run_only_restricts_and_reports_missing_provider(monkeypatch):
     assert ap.complete_text("x", only=["google"])[1] == "google:g" and calls == ["google:g"]
     with pytest.raises(ap.AIUnavailable):
         ap.complete_text("x", only=["anthropic"])
+
+
+def test_prefixed_keys_and_missing_provider_hint(monkeypatch):
+    for k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY", "APP_OPENAI_API_KEY", "APP_ANTHROPIC_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("APP_GEMINI_API_KEY", "g-key")
+    monkeypatch.setenv("GROQ_API_KEY", "q-key")
+    monkeypatch.setattr(ap, "build_chain", lambda *a, **k: _real_build(cfg=_Cfg))
+    have = {c.provider for c in ap.build_chain()}
+    assert {"google", "groq"} <= have
+    assert "anthropic" in ap.missing_providers() and "google" not in ap.missing_providers()

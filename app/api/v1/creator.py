@@ -333,17 +333,44 @@ async def creator_enrollment_filters(user: User = Depends(require_creator_or_adm
 async def creator_earnings(
     user: User = Depends(require_creator_or_admin),
     db: Session = Depends(get_db),
+    page: int = Query(1, ge=1),
+    per_page: int = Query(25, ge=1, le=100),
+    purchase_type: Optional[str] = Query(None, description="enrolment_self_paced | enrolment_instructor_led | instructor_led_upgrade | unrecorded"),
+    course_id: Optional[int] = None,
+    path_id: Optional[int] = None,
+    search: Optional[str] = Query(None, max_length=100),
 ):
     my_course_ids = [c.id for c in db.query(Course).filter(Course.creator_id == user.id).all()]
     my_path_ids = [row[0] for row in db.query(LearningPath.id).filter(LearningPath.owner_id == user.id).all()]
     if not my_course_ids and not my_path_ids:
-        return {"payments": [], "total": 0}
+        return {"payments": [], "total": 0, "count": 0, "page": 1, "pages": 0, "per_page": per_page, "summary": {}}
 
     payments = db.query(Payment).filter(
         or_(Payment.course_id.in_(my_course_ids), Payment.path_id.in_(my_path_ids)),
         Payment.tx_status == PaymentStatus.successful,
     ).options(joinedload(Payment.course), joinedload(Payment.path)).order_by(Payment.created_at.desc()).all()
 
+    from app.services.enrollment_tracker import payment_purchase
+    rows = []
+    for p in payments:
+        info = payment_purchase(p)
+        rows.append((p, info))
+    summary: dict = {}
+    for p, info in rows:
+        b = summary.setdefault(info["purchase_type"], {"count": 0, "creator_amount": 0.0})
+        b["count"] += 1
+        b["creator_amount"] = round(b["creator_amount"] + float(p.creator_amount or 0), 2)
+    if course_id:
+        rows = [r for r in rows if r[0].course_id == course_id]
+    if path_id:
+        rows = [r for r in rows if r[0].path_id == path_id]
+    if purchase_type:
+        rows = [r for r in rows if r[1]["purchase_type"] == purchase_type]
+    if search and search.strip():
+        q = search.strip().lower()
+        rows = [r for r in rows if q in ((r[0].course.title if r[0].course else "") + " " + (r[0].path.title if r[0].path else "")).lower()]
+    count = len(rows)
+    chunk = rows[(page - 1) * per_page: page * per_page]
     return {
         "payments": [
             {
@@ -351,10 +378,12 @@ async def creator_earnings(
                 "platform_amount": p.platform_amount, "currency": p.currency,
                 "course": {"id": p.course.id, "title": p.course.title} if p.course else None,
                 "path": {"id": p.path.id, "title": p.path.title} if p.path else None,
-                "created_at": p.created_at,
+                "created_at": p.created_at, **info,
             }
-            for p in payments
+            for p, info in chunk
         ],
-        "total": round(sum(p.creator_amount or 0 for p in payments), 2),
+        "total": round(sum(p.creator_amount or 0 for p in payments), 2),   # all-time earnings, unaffected by filters
+        "count": count, "page": page, "per_page": per_page, "pages": (count + per_page - 1) // per_page,
+        "summary": summary,
     }
 

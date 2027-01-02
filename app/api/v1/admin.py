@@ -1008,6 +1008,14 @@ async def admin_list_certificates(
 # ADMIN ENROLLMENT MANAGEMENT — Course & Path
 # ═══════════════════════════════════════════════════════════════════════════════
 
+@router.post("/enrollments/infer-instructor-led", dependencies=[Depends(require_admin)])
+async def infer_instructor_led(apply: bool = Query(False), db: Session = Depends(get_db)):
+    """Repair enrolments bought before the learning mode was stored. Dry-run unless apply=true.
+    Only payments whose amount proves an instructor-led purchase are touched."""
+    from app.services.enrollment_tracker import infer_instructor_led_from_payments
+    return infer_instructor_led_from_payments(db, apply=apply)
+
+
 @router.get("/enrollments/options", dependencies=[Depends(require_admin)])
 async def enrollment_filter_options(db: Session = Depends(get_db)):
     """Course and path pickers for the enrollment filters (id + title only)."""
